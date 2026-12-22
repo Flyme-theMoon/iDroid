@@ -510,6 +510,9 @@ void* serve_client(void* arg) {
       if (g_keyboard_leds[i].owner == fd && g_keyboard_leds[i].pending) return i;
     return kKeyboards;
   };
+  // An input-only media client never displays frames. Free the last full-resolution RGBA
+  // buffer instead of keeping it for the life of its persistent control connection.
+  auto release_frame_buffer = [&]() { std::vector<uint8_t>().swap(out); };
   uint32_t sent_sensor_us[kSensors + 1] = {};  // a new client samples nothing
   uint32_t sent_cursor_img = 0;
   uint32_t sent_cursor_pos = 0;
@@ -554,6 +557,7 @@ void* serve_client(void* arg) {
       if (!panel_client_takes_picture(picture_mode, g_changes, seen, g_host_changes, seen_host)) {
         seen = g_changes;
         seen_host = g_host_changes;
+        if (picture_mode == PanelPictureMode::kNone) release_frame_buffer();
         continue;
       }
       const uint64_t now = now_us();
@@ -662,18 +666,30 @@ void* serve_client(void* arg) {
         break;
       continue;
     }
-    // The input-only mode can be enabled while the serve thread is outside g_lock. Do not
-    // perform the expensive CPU scan in that race; its generation has already been consumed.
-    if (client.input_only.load(std::memory_order_acquire)) continue;
+    // The input-only mode can be enabled while the serve thread is outside g_lock. Recheck
+    // before the expensive scan, after the scan (the mode can arrive during it), and again
+    // immediately before a frame write. Its generation has already been consumed.
+    if (client.input_only.load(std::memory_order_acquire)) {
+      release_frame_buffer();
+      continue;
+    }
     pacer.note_scan(now_us(), scan_cap_fps);
     uint32_t w = 0, h = 0;
     uint64_t hash = scan(&out, &w, &h);
+    if (client.input_only.load(std::memory_order_acquire)) {
+      release_frame_buffer();
+      continue;
+    }
     if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
     sent_hash = hash;
     hdr[0] = kFrameMagic;
     hdr[1] = w;
     hdr[2] = h;
     hdr[3] = seen;
+    if (client.input_only.load(std::memory_order_acquire)) {
+      release_frame_buffer();
+      continue;
+    }
     if (!write_all(fd, hdr, sizeof hdr) || !write_all(fd, out.data(), out.size())) break;
   }
   shutdown(fd, SHUT_RDWR);

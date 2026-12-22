@@ -12,4 +12,11 @@ final class BackgroundPlaybackPolicy {
         // global iOS preference was enabled before switching guests.
         return iosGuest && backgroundPreferenceEnabled;
     }
+
+    static boolean releaseSharedReaderAfterPanelStop(boolean retainBackground,
+                                                     boolean anotherStartedPanel) {
+        // During Activity replacement the new panel is started before the retiring panel stops.
+        // Its process-wide AudioLink must survive that old onStop when a visible owner remains.
+        return !retainBackground && !anotherStartedPanel;
+    }
 }

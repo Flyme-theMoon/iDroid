@@ -1565,12 +1565,14 @@ public final class MainActivity extends Activity {
         boolean retainAudioInBackground = OneTouchAudio.retainAudioInBackground(this);
         synchronized (AudioLink.class) {
             audioStartAllowed = false;
-            AudioLink.panelStopped(this);
-            if (!retainAudioInBackground) {
+            // A replacement Activity can already be started and own the process-wide reader.
+            // Only the last stopping panel with background retention disabled may retire it.
+            boolean stoppedSharedAudio =
+                    AudioLink.retireAfterPanelStop(this, retainAudioInBackground);
+            if (stoppedSharedAudio) {
                 // Background listening is off: leave immediately even if PCM is still active.
                 // Permanent focus-loss state is burst-scoped and is abandoned with this claim;
                 // the next foreground start gets a fresh burst and focus request.
-                AudioLink.stopLive();
                 PlaybackController.stopLive();
             }
         }

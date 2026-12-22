@@ -79,14 +79,16 @@ final class MediaCommander {
         try {
             if (connection == null || connection.closed) {
                 closeBackground();
-                connection = new BackgroundConnection(
-                        HostSocket.connect(PanelLink.socketPath(app)));
+                HostSocket socket = HostSocket.connect(PanelLink.socketPath(app));
+                OutputStream handshake = socket.getOutputStream();
+                handshake.write(inputOnlyFrame());
+                handshake.flush();
+                connection = new BackgroundConnection(socket);
                 connection.startDrain();
                 background = connection;
             }
 
             OutputStream out = connection.socket.getOutputStream();
-            out.write(inputOnlyFrame());
             out.write(keyFrame(usage, true));
             out.write(keyFrame(usage, false));
             out.flush();

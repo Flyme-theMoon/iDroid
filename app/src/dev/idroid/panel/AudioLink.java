@@ -74,6 +74,21 @@ final class AudioLink {
         return !startedPanels.isEmpty();
     }
 
+    /**
+     * Removes a stopping panel and retires the shared reader only when background retention is
+     * off and no replacement/visible panel remains started. Returns whether the caller should
+     * also retire playback controls. Callers invoke this while holding {@code AudioLink.class}.
+     */
+    static synchronized boolean retireAfterPanelStop(Object panel, boolean retainBackground) {
+        panelStopped(panel);
+        if (!BackgroundPlaybackPolicy.releaseSharedReaderAfterPanelStop(
+                retainBackground, hasStartedPanel())) {
+            return false;
+        }
+        stopLive();
+        return true;
+    }
+
     /** The process-wide reader for this guest's audio socket. */
     static synchronized AudioLink obtain(android.content.Context app, File path) {
         if (live != null && live.running && path.equals(live.livePath)) return live;

@@ -120,7 +120,7 @@ static void check_panel_picture_subscription() {
         "display client scans software-rendered swaps");
   check(panel_client_takes_picture(PanelPictureMode::kHostHidden, 2, 1, 1, 1),
         "host-hidden client scans software-rendered swaps");
-  check(!panel_client_takes_picture(PanelPictureMode::kHostHidden, 2, 1, 2, 2),
+  check(!panel_client_takes_picture(PanelPictureMode::kHostHidden, 2, 1, 2, 1),
         "host-hidden client skips GPU-host-only swaps");
   check(!panel_client_takes_picture(PanelPictureMode::kNone, 2, 1, 1, 1),
         "input-only client skips software-rendered swaps");
