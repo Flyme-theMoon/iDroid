@@ -42,6 +42,8 @@ final class Kernel {
     private static volatile String activeMacPanelSpec;
     private static volatile File lastMacPanelFile;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
+    private static volatile boolean reattachedGuest;  // a surviving guest owned by an earlier app process
+    private static volatile boolean controlsDetached;  // terminal shutdown/switch state until next boot
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
     private static boolean shuttingDown;  // terminal for this app process, guarded by Kernel.class
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
@@ -58,6 +60,14 @@ final class Kernel {
 
     static boolean gpuRequired() {
         return gpuRequired;
+    }
+
+    /** Whether the current guest process or a reattached surviving guest is available. */
+    static boolean guestAlive() {
+        if (controlsDetached) return false;
+        Process p = process;
+        if (p != null) return p.isAlive();
+        return reattachedGuest;
     }
 
     private Kernel() { }
@@ -114,8 +124,10 @@ final class Kernel {
     }
 
     private static State boot(Context c, boolean safe) {
+        controlsDetached = false;
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) {
+            reattachedGuest = false;
             if (Device.current(c).wifiBridge()) WifiLink.start(c);
             return State.RUNNING;
         }
@@ -126,6 +138,7 @@ final class Kernel {
         // A surviving guest child can still answer the panel after launchd was killed.
         // Only trust the socket when we have no launchd handle (an earlier app process).
         if (process == null && panelAnswers(c)) {
+            reattachedGuest = true;
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if ((current == Device.PHONE || current == Device.MAC) && video == null)
@@ -142,6 +155,7 @@ final class Kernel {
         }
         WifiLink.stop();
         synchronized (bootLock) {
+            reattachedGuest = false;
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
         }
@@ -371,6 +385,7 @@ final class Kernel {
                 WifiLink.start(c);
                 WifiLink.poke();
             }
+            reattachedGuest = false;
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
@@ -515,12 +530,16 @@ final class Kernel {
      */
     static synchronized void switchTo(Context c, Device d) {
         synchronized (bootLock) { ++generation; }  // retire even a watcher without a Process
+        controlsDetached = true;  // background commands must observe the detached guest state
+        AudioLink.stopLive();  // device switch ends this guest's audio
+        PlaybackController.stopLive();
         BackgroundService.stop();
         WifiLink.stop();
         ExitReport.finish();
         killAll();
         stats = null;
         process = null;
+        reattachedGuest = false;
         activeMacPanelSpec = null;
         saveMacPanelSpec(c, null);
         // The processes are ending, not ended: the new device's system starts once the old
@@ -838,8 +857,17 @@ final class Kernel {
         End end;
         synchronized (bootLock) {
             if (boot != generation) return -1;  // the marker may already belong to another guest
+            // Only a watcher of this boot may retire its links. A stale reattach watcher
+            // must not stop the audio channel of the guest that replaced it.
+            AudioLink.stopLive();
+            // Retire the MediaSession on every end path, including a reattached guest that
+            // vanished without a Process handle or shutdown marker.
+            PlaybackController.stopLive();
             end = takeEnd(marker, status);
-            if (end != End.UNKNOWN || child == null) ++generation;
+            if (end != End.UNKNOWN || child == null) {
+                reattachedGuest = false;
+                ++generation;
+            }
         }
         if (end == End.UNKNOWN) {
             if (child != null) closeVideo();  // leave unexpected exits to the boot watcher
@@ -923,6 +951,9 @@ final class Kernel {
 
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
+        controlsDetached = true;  // background commands must observe terminal guest state
+        AudioLink.stopLive();
+        PlaybackController.stopLive();
         BackgroundService.stop();
         WifiLink.stop();
         ExitReport.finish();
@@ -930,6 +961,7 @@ final class Kernel {
         killAll();
         stats = null;
         process = null;
+        reattachedGuest = false;
         activeMacPanelSpec = null;
         File f = lastMacPanelFile;
         if (f != null) f.delete();

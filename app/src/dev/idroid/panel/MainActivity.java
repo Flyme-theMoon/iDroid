@@ -33,7 +33,6 @@ public final class MainActivity extends Activity {
     private MicLink mic;
     private final BluetoothPower bluetooth = new BluetoothPower(this);
     private MotionLink motionLink;
-    private AudioLink sound;
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
@@ -321,6 +320,8 @@ public final class MainActivity extends Activity {
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
         end = restart -> {
+            // The guest system ended (shutdown or restart): close its links here.
+            AudioLink.stopLive();
             if (!restart) {
                 runOnUiThread(this::finishAndRemoveTask);
                 return;
@@ -678,7 +679,7 @@ public final class MainActivity extends Activity {
         panel.mouseDevicesChanged();
         link.keyboard.devicesChanged();
         gamepad.devicesChanged();
-        sound.devicesChanged(this);
+        AudioLink.devicesChanged(this);
     }
 
     private void inputFocus(boolean focused) {
@@ -894,6 +895,10 @@ public final class MainActivity extends Activity {
     /** Opt-in: normal AudioTrack path so system audio effects (Dolby, spatial) apply. */
     static final String AUDIO_EFFECTS = "audio-effects";
     private boolean resumed;
+    // AudioLink lifecycle generation for the currently started Activity. The boot worker and
+    // onStop serialize the check/start/stop transition on AudioLink.class so a late boot cannot
+    // resurrect a reader after the user left with background listening disabled.
+    private boolean audioStartAllowed;
 
     static boolean hasPip(android.content.Context c) {
         return c.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE);
@@ -1163,6 +1168,11 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        MediaCommander.attachForeground(link);
+        synchronized (AudioLink.class) {
+            audioStartAllowed = true;
+            AudioLink.panelStarted(this);
+        }
         if (displayManager != null) {
             if (Build.VERSION.SDK_INT >= 36) registerDisplayListenerApi36();
             else displayManager.registerDisplayListener(displayListener, volumeHandler);
@@ -1179,12 +1189,8 @@ public final class MainActivity extends Activity {
         syncDisplayRefreshRate(startDisplay);
         final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
-        // Seed the phone's ringer position before starting the boot thread so
-        // PanelLink's connect handshake never sends its default (ring=true) ahead
-        // of the actual Android ringer mode (#1103).
+        // Seed PanelLink's ringer record before its connect handshake, matching mainline.
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
-        final AudioLink startSound = new AudioLink();
-        sound = startSound;
         syncMacDisplay();
         if (!watch && !mac) {
             getSystemService(android.hardware.input.InputManager.class).registerInputDeviceListener(inputDevices, volumeHandler);
@@ -1203,12 +1209,47 @@ public final class MainActivity extends Activity {
                 }
                 Kernel.State state = Kernel.boot(app);
                 if (state != Kernel.State.RUNNING) {
-                    BackgroundService.stop();
+                    AudioLink.stopLive();
+                    BackgroundService.stop(Kernel.generation());
                     boolean gpu = state == Kernel.State.FAILED && Kernel.gpuRequired();
                     runOnUiThread(() -> showBootFailure(startLink, state, gpu));
                     return;
                 }
-                BackgroundService.start(app);
+                Device bootedDevice = Device.current(app);
+                int bootedGeneration = Kernel.generation();
+                BackgroundService.start(app, bootedDevice, bootedGeneration);
+                // Publish the reader only after boot succeeded, under the same lock that
+                // switchTo/guestEnded use. A stale reader stopped by an old guest can no
+                // longer be handed to this one, and a guest ending waits for this block.
+                boolean backgroundAudio =
+                        OneTouchAudio.retainAudioInBackground(app, bootedDevice);
+                boolean foregroundAudioCurrent;
+                synchronized (AudioLink.class) {
+                    foregroundAudioCurrent = audioStartAllowed
+                            && link == startLink && !isFinishing() && !isDestroyed();
+                    if (link != startLink) {
+                        // This worker became stale before it got the lock: a newer onStart or
+                        // onStop owns the shared reader now. The current start or the panel
+                        // lifecycle performs the start/stop; a stale worker must not touch it.
+                    } else if (Device.current(app) != Device.WATCH
+                            && (backgroundAudio || foregroundAudioCurrent)) {
+                        // Foreground audio is unconditional while this start generation is
+                        // current. The preference only decides whether onStop may retain it.
+                        AudioLink reader = AudioLink.obtain(app, AudioLink.socketPath(app));
+                        reader.start(app, AudioLink.socketPath(app));
+                        AudioLink.effectsChanged();
+                    } else {
+                        // Either this is a watch guest, or onStop already won the race and
+                        // background listening is off. Never leave a late boot reader running.
+                        AudioLink.stopLive();
+                    }
+                }
+                // The foreground Activity owns ringer synchronization over the ordinary panel
+                // connection. Background media retention itself is owned by BackgroundService.
+                if (link == startLink && Device.current(app).ios()) {
+                    startLink.ringer(audio.getRingerMode()
+                            == android.media.AudioManager.RINGER_MODE_NORMAL);
+                }
             }
             // The Mac has no SendToAndroid poller. Refresh Android's cached roots after repair.
             if (Device.current(app) == Device.MAC) IosFiles.rootsChanged(app);
@@ -1224,7 +1265,6 @@ public final class MainActivity extends Activity {
             panel.observe(startLink, current, previous != current);
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
             startLink.start(PanelLink.socketPath(app));
-            startSound.start(app, AudioLink.socketPath(app));
             if (homeReady != null) {
                 // A new boot has now removed the previous marker. onStop retires the link
                 // before stopping these watches; check it under the same lock as stop().
@@ -1238,7 +1278,9 @@ public final class MainActivity extends Activity {
             if (Kernel.started()) watchBoot(app);
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
-        haptics = HapticLink.open(this, startSound::outputLatencyMs);
+        // Read the live reader, not an instance captured before boot: the old one may have
+        // been retired while this Activity was starting.
+        haptics = HapticLink.open(this, AudioLink::currentOutputLatencyMs);
         volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
                 this::onGuestVolume, mac ? this::syncMacVolume : this::decideReturn);
         linkDecided = false;  // the answer comes with this connection, before one of its records
@@ -1292,7 +1334,11 @@ public final class MainActivity extends Activity {
     private final android.content.BroadcastReceiver ringerMode = new android.content.BroadcastReceiver() {
         @Override
         public void onReceive(android.content.Context context, android.content.Intent intent) {
-            link.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+            boolean ring = ((android.media.AudioManager) context.getSystemService(
+                    android.content.Context.AUDIO_SERVICE))
+                    .getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL;
+            // PanelLink is inactive after onStop and its writer ignores this until reconnect.
+            link.ringer(ring);
         }
     };
 
@@ -1327,7 +1373,7 @@ public final class MainActivity extends Activity {
                 if (boot != Kernel.generation()) return;
                 if (!Kernel.ended()) continue;
                 Kernel.report(boot, () -> {  // this boot's system is gone
-                    BackgroundService.stop();
+                    BackgroundService.stop(boot);
                     WifiLink.stop();
                 });
                 if (owner.get() == null) return;
@@ -1376,7 +1422,7 @@ public final class MainActivity extends Activity {
         @Override public void onAudioDevicesAdded(android.media.AudioDeviceInfo[] added) { update(); }
         @Override public void onAudioDevicesRemoved(android.media.AudioDeviceInfo[] removed) { update(); }
         private void update() {
-            if (!watch && !mac && sound != null) sound.devicesChanged(MainActivity.this);
+            if (!watch && !mac) AudioLink.devicesChanged(MainActivity.this);
             if (mac || watch) applyGuestVolume();
         }
     };
@@ -1516,7 +1562,19 @@ public final class MainActivity extends Activity {
             inputFocus(false);
         }
         if (volume != null) volume.stop();
-        if (sound != null) sound.stop();
+        boolean retainAudioInBackground = OneTouchAudio.retainAudioInBackground(this);
+        synchronized (AudioLink.class) {
+            audioStartAllowed = false;
+            AudioLink.panelStopped(this);
+            if (!retainAudioInBackground) {
+                // Background listening is off: leave immediately even if PCM is still active.
+                // Permanent focus-loss state is burst-scoped and is abandoned with this claim;
+                // the next foreground start gets a fresh burst and focus request.
+                AudioLink.stopLive();
+                PlaybackController.stopLive();
+            }
+        }
+        MediaCommander.detachForeground(link);
         link.stop();
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();
@@ -1530,6 +1588,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        AudioLink.panelStopped(this);
         if (visible == self) visible = null;
         self.clear();
         if (Kernel.onEnd == end) Kernel.onEnd = null;

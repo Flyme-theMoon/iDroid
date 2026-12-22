@@ -90,6 +90,7 @@ constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kTimeSampleMagic = 0x53544449;  // 'IDTS'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
+constexpr uint32_t kNoPicturesInputOnly = 2;       // 'IDNP' mode: no frame scans/delivery
 constexpr uint32_t kCursorOptInMagic = 0x55434449;  // 'IDCU'
 constexpr uint32_t kColorMatrixMagic = 0x58434449;  // 'IDCX': then 9 floats, row-major, linear light
 constexpr uint32_t kColorOptInMagic = 0x4f434449;   // 'IDCO'
@@ -175,6 +176,7 @@ struct PanelClient {
   bool gone = false;  // its connection ended (under g_lock)
   bool sample_clock = false;  // a client on another clock asked for a time sample
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
+  std::atomic<bool> input_only{false};  // 'IDNP' 2: never scan/deliver frames
   bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
   bool wants_color = false;  // opted into 'IDCX' via 'IDCO' (under g_lock)
 };
@@ -351,7 +353,9 @@ void* touch_main(void* arg) {
       memcpy(&in.x, &w[1], 4);
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
+      client->input_only.store(w[0] == kNoPicturesInputOnly, std::memory_order_release);
       client->host_shown = w[0] == 0;
+      pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       continue;
     } else if (magic == kCursorOptInMagic) {
@@ -544,7 +548,10 @@ void* serve_client(void* arg) {
         pthread_cond_wait(&g_cond, &g_lock);
         continue;
       }
-      if (!client.host_shown && g_changes - seen == g_host_changes - seen_host) {
+      const auto picture_mode = client.input_only.load(std::memory_order_acquire)
+          ? PanelPictureMode::kNone
+          : (client.host_shown ? PanelPictureMode::kAll : PanelPictureMode::kHostHidden);
+      if (!panel_client_takes_picture(picture_mode, g_changes, seen, g_host_changes, seen_host)) {
         seen = g_changes;
         seen_host = g_host_changes;
         continue;
@@ -655,6 +662,9 @@ void* serve_client(void* arg) {
         break;
       continue;
     }
+    // The input-only mode can be enabled while the serve thread is outside g_lock. Do not
+    // perform the expensive CPU scan in that race; its generation has already been consumed.
+    if (client.input_only.load(std::memory_order_acquire)) continue;
     pacer.note_scan(now_us(), scan_cap_fps);
     uint32_t w = 0, h = 0;
     uint64_t hash = scan(&out, &w, &h);
