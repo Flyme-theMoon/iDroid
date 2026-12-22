@@ -15,24 +15,24 @@ public final class PanelLifecycleTest {
         Object oldPanel = new Object();
         Object replacementPanel = new Object();
 
-        AudioLink.panelStarted(oldPanel);
-        AudioLink.panelStarted(replacementPanel);
+        PanelLifecycle.panelStarted(oldPanel);
+        PanelLifecycle.panelStarted(replacementPanel);
 
-        check(!AudioLink.retireAfterPanelStop(oldPanel, false),
+        check(!PanelLifecycle.retireAfterPanelStop(oldPanel, false),
                 "stopping the old panel while a replacement is started must keep shared audio");
-        check(AudioLink.hasStartedPanel(),
+        check(PanelLifecycle.hasStartedPanel(),
                 "the replacement panel remains registered after the old panel stops");
 
-        check(AudioLink.retireAfterPanelStop(replacementPanel, false),
+        check(PanelLifecycle.retireAfterPanelStop(replacementPanel, false),
                 "the last started panel may retire shared audio when background audio is off");
-        check(!AudioLink.hasStartedPanel(), "all panels are removed after the final stop");
+        check(!PanelLifecycle.hasStartedPanel(), "all panels are removed after the final stop");
 
         // Background retention intentionally keeps the reader after HOME even with no panel.
         Object homePanel = new Object();
-        AudioLink.panelStarted(homePanel);
-        check(!AudioLink.retireAfterPanelStop(homePanel, true),
+        PanelLifecycle.panelStarted(homePanel);
+        check(!PanelLifecycle.retireAfterPanelStop(homePanel, true),
                 "enabled background retention keeps audio after the last panel stops");
-        check(!AudioLink.hasStartedPanel(), "HOME still removes the stopped Activity registration");
+        check(!PanelLifecycle.hasStartedPanel(), "HOME still removes the stopped Activity registration");
 
         System.out.println("PanelLifecycleTest: ok");
     }

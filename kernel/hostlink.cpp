@@ -547,6 +547,10 @@ void* serve_client(void* arg) {
       if (gone || power_changed || client.sample_clock || sensor || cursor_img || cursor_pos_changed ||
           color_changed || changed_pad() != kGamepads || changed_led() != kKeyboards) break;
 
+      // IDNP mode 2 broadcasts the condition even when the guest display is static and the
+      // generation is unchanged. Reclaim the last scanned RGBA buffer before sleeping again.
+      if (client.input_only.load(std::memory_order_acquire)) release_frame_buffer();
+
       if (g_changes == seen) {
         pthread_cond_wait(&g_cond, &g_lock);
         continue;

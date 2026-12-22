@@ -80,12 +80,14 @@ final class MediaCommander {
             if (connection == null || connection.closed) {
                 closeBackground();
                 HostSocket socket = HostSocket.connect(PanelLink.socketPath(app));
+                // Publish before the handshake so a failed IDNP write/flush still has an owner
+                // that closes the newly connected socket in the catch block.
+                connection = new BackgroundConnection(socket);
+                background = connection;
                 OutputStream handshake = socket.getOutputStream();
                 handshake.write(inputOnlyFrame());
                 handshake.flush();
-                connection = new BackgroundConnection(socket);
                 connection.startDrain();
-                background = connection;
             }
 
             OutputStream out = connection.socket.getOutputStream();

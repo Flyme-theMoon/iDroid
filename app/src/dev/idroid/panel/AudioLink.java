@@ -55,36 +55,28 @@ final class AudioLink {
     // It is retired when the guest system actually ends, never when the Activity stops.
     private static AudioLink live;  // guarded by AudioLink.class
     private File livePath;
-    // Activities between onStart and onStop. In split screen and PiP the panel Activity can
-    // stay started while Settings (its own task) is on top, so a settings toggle must know
-    // whether a foreground panel still owns playback. Guarded by AudioLink.class.
-    private static final java.util.WeakHashMap<Object, Boolean> startedPanels =
-            new java.util.WeakHashMap<>();
 
     /** Records a panel Activity's onStart so shared-audio toggles know a visible owner exists. */
-    static synchronized void panelStarted(Object panel) {
-        if (panel != null) startedPanels.put(panel, Boolean.TRUE);
+    static void panelStarted(Object panel) {
+        PanelLifecycle.panelStarted(panel);
     }
 
-    static synchronized void panelStopped(Object panel) {
-        if (panel != null) startedPanels.remove(panel);
+    static void panelStopped(Object panel) {
+        PanelLifecycle.panelStopped(panel);
     }
 
-    static synchronized boolean hasStartedPanel() {
-        return !startedPanels.isEmpty();
+    static boolean hasStartedPanel() {
+        return PanelLifecycle.hasStartedPanel();
     }
 
     /**
      * Removes a stopping panel and retires the shared reader only when background retention is
      * off and no replacement/visible panel remains started. Returns whether the caller should
-     * also retire playback controls. Callers invoke this while holding {@code AudioLink.class}.
+     * also retire playback controls. The AudioLink monitor makes the lifecycle decision and
+     * reader teardown atomic with respect to {@link #obtain} and {@link #stopLive}.
      */
     static synchronized boolean retireAfterPanelStop(Object panel, boolean retainBackground) {
-        panelStopped(panel);
-        if (!BackgroundPlaybackPolicy.releaseSharedReaderAfterPanelStop(
-                retainBackground, hasStartedPanel())) {
-            return false;
-        }
+        if (!PanelLifecycle.retireAfterPanelStop(panel, retainBackground)) return false;
         stopLive();
         return true;
     }
