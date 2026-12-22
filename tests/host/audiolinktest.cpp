@@ -111,8 +111,27 @@ static void check_private_connection() {
   puts("private audio across TCP retries: ok");
 }
 
+static void check_panel_picture_subscription() {
+  using idroid::hostlink::PanelPictureMode;
+  using idroid::hostlink::panel_client_takes_picture;
+
+  // A CPU/software swap is a normal generation but not a GPU-host generation.
+  check(panel_client_takes_picture(PanelPictureMode::kAll, 2, 1, 1, 1),
+        "display client scans software-rendered swaps");
+  check(panel_client_takes_picture(PanelPictureMode::kHostHidden, 2, 1, 1, 1),
+        "host-hidden client scans software-rendered swaps");
+  check(!panel_client_takes_picture(PanelPictureMode::kHostHidden, 2, 1, 2, 1),
+        "host-hidden client skips GPU-host-only swaps");
+  check(!panel_client_takes_picture(PanelPictureMode::kNone, 2, 1, 1, 1),
+        "input-only client skips software-rendered swaps");
+  check(!panel_client_takes_picture(PanelPictureMode::kNone, 2, 1, 2, 1),
+        "input-only client skips GPU-host swaps");
+  puts("panel input-only picture subscription: ok");
+}
+
 int main() {
   using namespace idroid::hostlink;
+  check_panel_picture_subscription();
   alarm(8);
   unsetenv("IDROID_PANEL_BIND");
   sockaddr_in sa{};

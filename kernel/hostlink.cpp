@@ -90,6 +90,7 @@ constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kTimeSampleMagic = 0x53544449;  // 'IDTS'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
+constexpr uint32_t kNoPicturesInputOnly = 2;       // 'IDNP' mode: no frame scans/delivery
 constexpr uint32_t kCursorOptInMagic = 0x55434449;  // 'IDCU'
 constexpr uint32_t kColorMatrixMagic = 0x58434449;  // 'IDCX': then 9 floats, row-major, linear light
 constexpr uint32_t kColorOptInMagic = 0x4f434449;   // 'IDCO'
@@ -175,6 +176,7 @@ struct PanelClient {
   bool gone = false;  // its connection ended (under g_lock)
   bool sample_clock = false;  // a client on another clock asked for a time sample
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
+  std::atomic<bool> input_only{false};  // 'IDNP' 2: never scan/deliver frames
   bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
   bool wants_color = false;  // opted into 'IDCX' via 'IDCO' (under g_lock)
 };
@@ -351,7 +353,9 @@ void* touch_main(void* arg) {
       memcpy(&in.x, &w[1], 4);
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
+      client->input_only.store(w[0] == kNoPicturesInputOnly, std::memory_order_release);
       client->host_shown = w[0] == 0;
+      pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       continue;
     } else if (magic == kCursorOptInMagic) {
@@ -506,6 +510,9 @@ void* serve_client(void* arg) {
       if (g_keyboard_leds[i].owner == fd && g_keyboard_leds[i].pending) return i;
     return kKeyboards;
   };
+  // An input-only media client never displays frames. Free the last full-resolution RGBA
+  // buffer instead of keeping it for the life of its persistent control connection.
+  auto release_frame_buffer = [&]() { std::vector<uint8_t>().swap(out); };
   uint32_t sent_sensor_us[kSensors + 1] = {};  // a new client samples nothing
   uint32_t sent_cursor_img = 0;
   uint32_t sent_cursor_pos = 0;
@@ -540,13 +547,21 @@ void* serve_client(void* arg) {
       if (gone || power_changed || client.sample_clock || sensor || cursor_img || cursor_pos_changed ||
           color_changed || changed_pad() != kGamepads || changed_led() != kKeyboards) break;
 
+      // IDNP mode 2 broadcasts the condition even when the guest display is static and the
+      // generation is unchanged. Reclaim the last scanned RGBA buffer before sleeping again.
+      if (client.input_only.load(std::memory_order_acquire)) release_frame_buffer();
+
       if (g_changes == seen) {
         pthread_cond_wait(&g_cond, &g_lock);
         continue;
       }
-      if (!client.host_shown && g_changes - seen == g_host_changes - seen_host) {
+      const auto picture_mode = client.input_only.load(std::memory_order_acquire)
+          ? PanelPictureMode::kNone
+          : (client.host_shown ? PanelPictureMode::kAll : PanelPictureMode::kHostHidden);
+      if (!panel_client_takes_picture(picture_mode, g_changes, seen, g_host_changes, seen_host)) {
         seen = g_changes;
         seen_host = g_host_changes;
+        if (picture_mode == PanelPictureMode::kNone) release_frame_buffer();
         continue;
       }
       const uint64_t now = now_us();
@@ -655,15 +670,30 @@ void* serve_client(void* arg) {
         break;
       continue;
     }
+    // The input-only mode can be enabled while the serve thread is outside g_lock. Recheck
+    // before the expensive scan, after the scan (the mode can arrive during it), and again
+    // immediately before a frame write. Its generation has already been consumed.
+    if (client.input_only.load(std::memory_order_acquire)) {
+      release_frame_buffer();
+      continue;
+    }
     pacer.note_scan(now_us(), scan_cap_fps);
     uint32_t w = 0, h = 0;
     uint64_t hash = scan(&out, &w, &h);
+    if (client.input_only.load(std::memory_order_acquire)) {
+      release_frame_buffer();
+      continue;
+    }
     if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
     sent_hash = hash;
     hdr[0] = kFrameMagic;
     hdr[1] = w;
     hdr[2] = h;
     hdr[3] = seen;
+    if (client.input_only.load(std::memory_order_acquire)) {
+      release_frame_buffer();
+      continue;
+    }
     if (!write_all(fd, hdr, sizeof hdr) || !write_all(fd, out.data(), out.size())) break;
   }
   shutdown(fd, SHUT_RDWR);

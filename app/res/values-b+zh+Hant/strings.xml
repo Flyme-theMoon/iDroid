@@ -363,6 +363,12 @@
     <string name="settings_audio_effects">系統音效</string>
     <string name="settings_audio_effects_on">讓客體音訊經過一般混音器，使裝置可套用系統音效（例如裝置與耳機支援時的 Dolby Atmos／空間音訊），可能改善音質。若發現觸覺回饋同步異常，請關閉此選項。</string>
     <string name="settings_audio_effects_off">低延遲路徑（預設），讓鈴聲與震動保持同步</string>
+    <string name="settings_background_audio">背景聽歌與媒體控制</string>
+    <string name="settings_background_audio_on">切到桌面或鎖屏後繼續播放，並啟用媒體工作階段播控；一般混音/系統音效由上方「系統音效」開關獨立控制。</string>
+    <string name="settings_background_audio_off">離開面板後停止背景播放和媒體控制；前景聲音路徑仍由「系統音效」開關控制。</string>
+    <string name="media_action_play_pause">播放或暫停</string>
+    <string name="media_action_next">下一首</string>
+    <string name="media_action_previous">上一首</string>
     <string name="settings_delete_system_installing">正在安裝 App，請在完成後重試。</string>
     <string name="settings_download_connections">韌體下載連線數</string>
     <string name="settings_download_connections_help">Apple 的伺服器對每條連線的速率有限，因此韌體會同時透過多個範圍分段下載。如果網路封鎖或減慢平行下載，請改用一條連線。連線較少時 CPU、記憶體與電池用量較低，但下載可能較慢。變更會在下次開始下載時生效；若正在下載，請先暫停再繼續。</string>

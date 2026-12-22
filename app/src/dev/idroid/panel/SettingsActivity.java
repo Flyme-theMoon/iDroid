@@ -1232,11 +1232,16 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.mic_input,
                         "microphone audio input 麦克风 录音 语音", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
-                indexSetting(R.string.settings_audio_effects,
-                        "audio effects sound equalizer 音效 声音 均衡器", Page.HARDWARE,
-                        R.drawable.ic_ui_home_hardware, blue);
             }
             if (ios) {
+                indexSetting(R.string.settings_audio_effects,
+                        "audio effects sound equalizer mixer dolby atmos 系统音效 声音 均衡器 "
+                                + "混音 杜比 全景声",
+                        Page.HARDWARE, R.drawable.ic_ui_home_hardware, blue);
+                indexSetting(R.string.settings_background_audio,
+                        "background listen playback media session controls lock screen "
+                                + "后台 听歌 播放 媒体 控制 锁屏",
+                        Page.HARDWARE, R.drawable.ic_ui_home_hardware, blue);
                 indexSetting(R.string.settings_privilege,
                         "privilege shizuku root adb 权限 提权", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
@@ -1812,12 +1817,34 @@ public final class SettingsActivity extends Activity {
                         MicLink.toggle(this, checked);
                         button.post(this::render);
                     });
-            boolean on = prefs.getBoolean(MainActivity.AUDIO_EFFECTS, false);
+        }
+        if (current.ios()) {
+            g = group(null);
+            android.content.SharedPreferences panelPrefs =
+                    getSharedPreferences(OneTouchAudio.PREFS, MODE_PRIVATE);
+
+            boolean audioEffectsOn = panelPrefs.getBoolean(MainActivity.AUDIO_EFFECTS, false);
             ui.switchRow(g, getString(R.string.settings_audio_effects),
-                    getString(on ? R.string.settings_audio_effects_on
-                            : R.string.settings_audio_effects_off), on,
+                    getString(audioEffectsOn ? R.string.settings_audio_effects_on
+                            : R.string.settings_audio_effects_off), audioEffectsOn,
                     (button, checked) -> {
-                        prefs.edit().putBoolean(MainActivity.AUDIO_EFFECTS, checked).apply();
+                        panelPrefs.edit().putBoolean(MainActivity.AUDIO_EFFECTS, checked).apply();
+                        // Rebuild the live reader's mixer route immediately when a panel exists.
+                        // AudioLink.effectsChanged() is a no-op before a reader is started.
+                        AudioLink.effectsChanged();
+                        button.post(this::render);
+                    });
+
+            boolean backgroundOn = OneTouchAudio.backgroundEnabled(this);
+            ui.switchRow(g, getString(R.string.settings_background_audio),
+                    getString(backgroundOn ? R.string.settings_background_audio_on
+                            : R.string.settings_background_audio_off), backgroundOn,
+                    (button, checked) -> {
+                        OneTouchAudio.setBackgroundEnabled(this, checked);
+                        // Service start validation and disable cleanup share one serial lifecycle
+                        // queue. Do not start links here based on isRunning(): a late service
+                        // command or guest generation change could otherwise race the switch.
+                        BackgroundService.applyMasterSwitch(getApplicationContext(), checked);
                         button.post(this::render);
                     });
         }
