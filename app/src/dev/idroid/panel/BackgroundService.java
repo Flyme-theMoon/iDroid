@@ -43,6 +43,8 @@ public final class BackgroundService extends Service {
     private static final int CONTROLS_AFTER_MS = 3000;
     /** A silence shorter than this, such as between two songs, is not a pause. */
     private static final int PAUSED_AFTER_MS = 1000;
+    /** How long a control shows what it asked for: iOS's sound ends seconds after a pause. */
+    private static final int ASKED_MS = 6000;
 
     private static volatile BackgroundService running;
 
@@ -51,6 +53,7 @@ public final class BackgroundService extends Service {
     private final Runnable update = this::updateControls;
     private AudioLink audio;
     private MediaSession session;  // from the first sound the held link plays
+    private boolean playing;  // what the controls show
 
     static void start(Context c) {
         try {
@@ -80,10 +83,7 @@ public final class BackgroundService extends Service {
             @Override public void onPlaying() { s.main.post(s::audioChanged); }
             // iOS does not know of Android's focus and would play on unheard.
             @Override public void onFocusLost() {
-                s.main.post(() -> {
-                    s.tap(PanelLink.USAGE_PAUSE);
-                    s.audioChanged();
-                });
+                s.main.post(() -> s.tap(PanelLink.USAGE_PAUSE));
             }
         });
         if (link.playing()) s.updateControls();
@@ -136,10 +136,13 @@ public final class BackgroundService extends Service {
     }
 
     private void updateControls() {
-        if (audio == null) return;
-        boolean playing = audio.playing();
+        if (audio != null) showControls(audio.playing());
+    }
+
+    private void showControls(boolean on) {
+        playing = on;
         if (session == null) {
-            if (!playing) return;
+            if (!on) return;
             session = new MediaSession(this, "iDroid");
             session.setCallback(new MediaSession.Callback() {
                 @Override public void onPlay() { tap(PanelLink.USAGE_PLAY); }
@@ -161,6 +164,11 @@ public final class BackgroundService extends Service {
     /** Presses one of iOS's media keys, while the panel is away. */
     private void tap(int usage) {
         if (audio == null) return;
+        if (session != null && (usage == PanelLink.USAGE_PLAY || usage == PanelLink.USAGE_PAUSE)) {
+            main.removeCallbacks(update);
+            showControls(usage == PanelLink.USAGE_PLAY);
+            main.postDelayed(update, ASKED_MS);
+        }
         java.io.File panel = PanelLink.socketPath(this);
         new Thread(() -> {
             try {
@@ -218,7 +226,6 @@ public final class BackgroundService extends Service {
                 .setContentIntent(open)
                 .setOngoing(true);
         if (session != null) {
-            boolean playing = audio != null && audio.playing();
             n.addAction(control(android.R.drawable.ic_media_previous, R.string.media_previous, PanelLink.USAGE_PREVIOUS));
             n.addAction(playing
                     ? control(android.R.drawable.ic_media_pause, R.string.media_pause, PanelLink.USAGE_PAUSE)
