@@ -86,7 +86,7 @@ public final class BackgroundService extends Service {
                 s.main.post(() -> s.tap(PanelLink.USAGE_PAUSE));
             }
         });
-        if (link.playing()) s.updateControls();
+        s.audioChanged();
         return true;
     }
 

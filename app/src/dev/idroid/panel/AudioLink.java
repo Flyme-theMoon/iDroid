@@ -161,8 +161,10 @@ final class AudioLink {
         return latencyMs;
     }
 
-    void listen(Listener l) {
+    /** `l` is also told of a focus this burst had lost before. */
+    synchronized void listen(Listener l) {
         listener = l;
+        if (l != null && trackWantsFocus && focusLostForBurst) l.onFocusLost();
     }
 
     /** Whether iOS is playing something that this device lets be heard. */
