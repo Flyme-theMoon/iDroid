@@ -742,7 +742,7 @@ public final class SettingsActivity extends Activity {
     private java.util.List<android.content.res.Resources> searchLocaleResources() {
         if (searchLocaleResources == null) {
             searchLocaleResources = new java.util.ArrayList<>();
-            String[] tags = {"en", "tr", "ja", "zh", "zh-Hant", "in", "ko", "ru"};
+            String[] tags = {"en", "tr", "ja", "zh", "zh-Hant", "in", "ms", "ko", "ru", "th", "hi", "pl", "uk", "fil", "nl", "ro", "cs", "bn"};
             android.content.res.Configuration base =
                     new android.content.res.Configuration(getResources().getConfiguration());
             for (String tag : tags) {
@@ -1232,16 +1232,11 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.mic_input,
                         "microphone audio input 麦克风 录音 语音", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
+                indexSetting(R.string.settings_audio_effects,
+                        "audio effects sound equalizer 音效 声音 均衡器", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
             }
             if (ios) {
-                indexSetting(R.string.settings_audio_effects,
-                        "audio effects sound equalizer mixer dolby atmos 系统音效 声音 均衡器 "
-                                + "混音 杜比 全景声",
-                        Page.HARDWARE, R.drawable.ic_ui_home_hardware, blue);
-                indexSetting(R.string.settings_background_audio,
-                        "background listen playback media session controls lock screen "
-                                + "后台 听歌 播放 媒体 控制 锁屏",
-                        Page.HARDWARE, R.drawable.ic_ui_home_hardware, blue);
                 indexSetting(R.string.settings_privilege,
                         "privilege shizuku root adb 权限 提权", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
@@ -1721,7 +1716,7 @@ public final class SettingsActivity extends Activity {
         }
         if (current == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            boolean rightHome = prefs.getBoolean(MainActivity.RIGHT_EDGE_HOME, false);
+            boolean rightHome = prefs.getBoolean(MainActivity.RIGHT_EDGE_HOME, true);
             ui.switchRow(g, getString(R.string.settings_right_edge_home),
                     getString(rightHome ? R.string.settings_right_edge_home_on : R.string.settings_right_edge_home_off),
                     rightHome, (button, checked) -> {
@@ -1817,34 +1812,12 @@ public final class SettingsActivity extends Activity {
                         MicLink.toggle(this, checked);
                         button.post(this::render);
                     });
-        }
-        if (current.ios()) {
-            g = group(null);
-            android.content.SharedPreferences panelPrefs =
-                    getSharedPreferences(OneTouchAudio.PREFS, MODE_PRIVATE);
-
-            boolean audioEffectsOn = panelPrefs.getBoolean(MainActivity.AUDIO_EFFECTS, false);
+            boolean on = prefs.getBoolean(MainActivity.AUDIO_EFFECTS, false);
             ui.switchRow(g, getString(R.string.settings_audio_effects),
-                    getString(audioEffectsOn ? R.string.settings_audio_effects_on
-                            : R.string.settings_audio_effects_off), audioEffectsOn,
+                    getString(on ? R.string.settings_audio_effects_on
+                            : R.string.settings_audio_effects_off), on,
                     (button, checked) -> {
-                        panelPrefs.edit().putBoolean(MainActivity.AUDIO_EFFECTS, checked).apply();
-                        // Rebuild the live reader's mixer route immediately when a panel exists.
-                        // AudioLink.effectsChanged() is a no-op before a reader is started.
-                        AudioLink.effectsChanged();
-                        button.post(this::render);
-                    });
-
-            boolean backgroundOn = OneTouchAudio.backgroundEnabled(this);
-            ui.switchRow(g, getString(R.string.settings_background_audio),
-                    getString(backgroundOn ? R.string.settings_background_audio_on
-                            : R.string.settings_background_audio_off), backgroundOn,
-                    (button, checked) -> {
-                        OneTouchAudio.setBackgroundEnabled(this, checked);
-                        // Service start validation and disable cleanup share one serial lifecycle
-                        // queue. Do not start links here based on isRunning(): a late service
-                        // command or guest generation change could otherwise race the switch.
-                        BackgroundService.applyMasterSwitch(getApplicationContext(), checked);
+                        prefs.edit().putBoolean(MainActivity.AUDIO_EFFECTS, checked).apply();
                         button.post(this::render);
                     });
         }
@@ -2436,6 +2409,7 @@ public final class SettingsActivity extends Activity {
 
     /** A width in points, or Auto (fit to this screen's real resolution without supersampling). */
     private String pointsLabel(int requested, PhoneDisplay current) {
+        if (requested == PhoneDisplay.IPHONE_14) return getString(R.string.phone_points_iphone14);
         if (requested == PhoneDisplay.AUTO) {
             if (Gpu.cpuChosen(this)) {
                 PhoneDisplay cpuFit = Device.phoneDisplay(this, PhoneDisplay.AUTO, 2);
@@ -2465,9 +2439,10 @@ public final class SettingsActivity extends Activity {
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
         int[] choices;
         if (zoom) {
-            choices = new int[PhoneDisplay.WIDTHS.length + 1];
+            choices = new int[PhoneDisplay.WIDTHS.length + 2];
             choices[0] = PhoneDisplay.AUTO;
-            System.arraycopy(PhoneDisplay.WIDTHS, 0, choices, 1, PhoneDisplay.WIDTHS.length);
+            choices[1] = PhoneDisplay.IPHONE_14;
+            System.arraycopy(PhoneDisplay.WIDTHS, 0, choices, 2, PhoneDisplay.WIDTHS.length);
         } else {
             choices = new int[]{2, 3, PhoneDisplay.AUTO};
         }

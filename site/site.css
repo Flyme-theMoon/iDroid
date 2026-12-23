@@ -48,19 +48,23 @@ nav .wrap { display: flex; align-items: center; gap: 28px; height: 60px; }
 .brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 700; font-size: 18px; }
 .brand:hover { text-decoration: none; }
 .brand img { width: 30px; height: 30px; }
-nav .links { display: flex; gap: 22px; margin-left: auto; font-size: 15px; }
-nav .links a { color: var(--muted); }
+nav .links { display: flex; align-items: center; gap: 22px; margin-left: auto; font-size: 15px; }
+nav .links a { color: var(--muted); white-space: nowrap; }
 nav .links a:hover { color: var(--text); text-decoration: none; }
 .ghi { width: 16px; height: 16px; fill: currentColor; vertical-align: -2px; margin-right: 6px; }
 .btn .ghi { margin-right: 0; }
 .lang {
-  border: 1px solid var(--line); background: transparent; color: var(--text);
-  border-radius: 999px; padding: 4px 12px; font: inherit; font-size: 14px; cursor: pointer;
+  display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 50%;
+  border: 1px solid var(--line); color: var(--text);
 }
-.lang { display: inline-block; white-space: nowrap; }
-.lang:hover { border-color: var(--green-dim); text-decoration: none; }
-nav .links a.get { color: #04140a; background: var(--green); border-radius: 999px; padding: 4px 14px; font-weight: 600; }
-nav .links a.get:hover { color: #04140a; filter: brightness(1.08); }
+.lang svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; }
+.lang:hover { border-color: var(--green-dim); color: var(--green); text-decoration: none; }
+nav .links a.guides, nav .links a.get { color: #04140a; border-radius: 999px; padding: 4px 14px; font-weight: 600; }
+nav .links a.guides { background: #fff; }
+nav .links a.get { background: var(--green); }
+nav .links a.guides:hover, nav .links a.get:hover { color: #04140a; filter: brightness(1.08); }
+nav .links a.guides:hover { filter: brightness(.88); }
+nav .links a.guides + a.get { margin-left: -10px; }
 
 /* hero */
 .hero { position: relative; overflow: hidden; padding: 88px 0 72px; }
@@ -294,7 +298,7 @@ footer p { margin: 6px 0; max-width: 60em; }
 }
 
 /* responsive */
-@media (max-width: 1040px) {
+@media (max-width: 1120px) {
   nav .links .md { display: none; }
 }
 @media (max-width: 960px) {
@@ -308,11 +312,14 @@ footer p { margin: 6px 0; max-width: 60em; }
   .works { grid-template-columns: 1fr; }
   .systems { grid-template-columns: 1fr 1fr; }
 }
-@media (max-width: 720px) {
+@media (max-width: 860px) {
   nav .links a:not(.keep) { display: none; }
   nav .links .wide { display: none; }
+}
+@media (max-width: 720px) {
   nav .wrap { gap: 16px; }
   nav .links { gap: 14px; }
+  nav .links a.guides + a.get { margin-left: -4px; }
   .hero { padding-top: 56px; }
   .stackcmp, .grid, .hl, .demo { grid-template-columns: 1fr; }
   .stack { min-width: 0; }
@@ -325,6 +332,7 @@ footer p { margin: 6px 0; max-width: 60em; }
 }
 /* The headline's second line has room for the longest name of a system. */
 @media (max-width: 480px) {
+  nav .links a.gh { display: none; }  /* the footer has it; the guides keep their place */
   .hero h1 { font-size: 8.6vw; }
   [data-lang="zh"] .hero h1 { font-size: 8.8vw; }
 }
@@ -387,13 +395,35 @@ footer .flinks a { color: var(--muted); }
 footer .flinks a:hover { color: var(--text); }
 
 /* The narrowest phones: the bar, the figures and the chosen system's line stay within the page. */
+@media (max-width: 400px) {
+  nav .brand { font-size: 0; gap: 0; }  /* the picture alone: the name is still read out */
+}
 @media (max-width: 350px) {
   nav .wrap { gap: 10px; }
   nav .links { gap: 10px; }
-  nav .brand { gap: 7px; font-size: 16px; }
+  nav .wrap { padding: 0 16px; }
   nav .brand img { width: 26px; height: 26px; }
-  nav .links a.get { padding: 4px 11px; }
-  nav .lang { padding-left: 9px; padding-right: 9px; }
+  nav .links a.guides, nav .links a.get { padding: 4px 11px; }
   .stat { min-width: 0; padding-left: 14px; padding-right: 8px; }
   .stat .n { font-size: 28px; }
+}
+
+/* the guides: their menu beside the text, below it on a narrow screen */
+.docs .wrap { max-width: var(--max); display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 0 56px; align-items: start; }
+.docmenu { position: sticky; top: 92px; font-size: 15px; }
+.docmenu p { margin: 0 0 8px; color: var(--muted); font-size: 13px; }
+.docmenu ul { list-style: none; padding: 0; margin: 0 0 24px; }
+.docmenu li { margin: 0; }
+.docmenu a { display: block; padding: 6px 12px; border-left: 2px solid var(--line); color: var(--muted); }
+.docmenu a:hover { color: var(--text); }
+.docmenu a[aria-current] { color: var(--green); border-color: var(--green); }
+.docs pre { overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; font-size: 14px; }
+.docs pre code { background: none; border: 0; padding: 0; }
+.shot { margin: 22px 0; }
+.shot img { display: block; width: 360px; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 18px; }
+.docs h2 { scroll-margin-top: 84px; }
+@media (max-width: 860px) {
+  .docs .wrap { grid-template-columns: minmax(0, 1fr); }
+  .docmenu { position: static; order: 1; margin: 56px 0 0; padding: 32px 0 0; border-top: 1px solid var(--line); }
+  .docmenu ul { margin-bottom: 16px; }
 }

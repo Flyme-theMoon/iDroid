@@ -91,8 +91,7 @@
 //     setting gyroCalibration bit 9 in CompassMotionReport::status only when true);
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
-//     no use for. u32 2 selects input-only mode and suppresses every framebuffer scan/delivery
-//     for this client, including software-rendered swaps. With u32 0, every picture again;
+//     no use for. With u32 0, every picture again;
 //   hardware cursor layer opt-in: u32 'IDCU', u32 enable (1: send 'IDCB'/'IDCP' cursor
 //     packets to this client, 0: omit them), then zeros. Clients that never send 'IDCU'
 //     do not receive cursor packets;
@@ -304,26 +303,6 @@ struct ScanPacer {
       next_scan_us += period;
   }
 };
-// Picture subscription selected by an 'IDNP' client.
-enum class PanelPictureMode {
-  kAll,         // 'IDNP' 0: GPU-host and software-rendered pictures
-  kHostHidden,  // 'IDNP' 1: omit pictures shown by the GPU host itself
-  kNone,        // 'IDNP' 2: input-only client; never scan or deliver frames
-};
-
-// Whether the panel serve loop should scan after a change generation. Unsigned generation
-// subtraction also handles wrap-around. This pure decision keeps software-swap suppression
-// testable without a framebuffer or socket.
-inline bool panel_client_takes_picture(PanelPictureMode mode, uint32_t changes, uint32_t seen,
-                                       uint32_t host_changes, uint32_t seen_host) {
-  if (mode == PanelPictureMode::kNone) return false;
-  if (mode == PanelPictureMode::kHostHidden &&
-      changes - seen == host_changes - seen_host) {
-    return false;
-  }
-  return true;
-}
-
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.
