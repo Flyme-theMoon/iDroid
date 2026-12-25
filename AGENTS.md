@@ -165,3 +165,23 @@ Load only the document that matches your current task:
 | Known user-facing bugs, device/kernel/CPU floors, GPU compatibility status | [KNOWN-ISSUES.md](KNOWN-ISSUES.md) |
 | Checking a kernel behavior against real XNU, adding an ABI test, listing a deviation | [tests/abi/README.md](tests/abi/README.md) |
 | License exceptions, DCO sign-off, clean-room policy, trademark rules | [CONTRIBUTING.md](CONTRIBUTING.md), [TRADEMARKS.md](TRADEMARKS.md) |
+
+## 个人 Fork 开发规范（Flyme-theMoon/iDroid）
+
+本仓库用于 Xiaomi Pad 7S Pro 的个人实验性开发。以下规范适用于本 Fork 的所有开发活动。
+
+### Git 安全规范
+
+- 所有代码只能推送到 `Flyme-theMoon/iDroid`（`origin`）。
+- `upstream`（`tiann/iDroid`）仅用于读取、拉取和同步上游代码。禁止向原作者仓库推送代码、创建 Issue、发表评论或进行任何其他写操作。
+- 未经本人明确授权，禁止创建任何 Pull Request，禁止强制推送（包括 `--force-with-lease`）。
+- 禁止修改远程仓库的可见性。
+- `main` 仅用于同步官方上游。默认开发分支为 `dev/xiaomi-pad-7s-pro`，后续功能可从该分支创建独立的 `feature/*` 分支。
+
+### 开发原则
+
+- 优先保持与上游项目的兼容性，降低后续同步成本。
+- 设备专项优化应尽可能模块化、配置化，避免将小米平板的硬件参数硬编码到通用逻辑中。
+- 保留原有功能。新增实验性功能应提供开关，并支持回退到原有行为。
+- 优先保持免 Root、免解锁 Bootloader 的运行方式。未经本人明确授权，不得执行 Root、解锁 Bootloader、刷机或清除设备数据。
+- 禁止提交任何密钥、凭据、个人数据、Apple 固件、小米闭源固件及无权分发的二进制文件。继续遵守上文对固件提取物、许可证和代码来源的限制。
