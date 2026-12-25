@@ -1,0 +1,9 @@
+# Keep device logs, binaries and generated archives local.
+/*
+!/.gitignore
+!/README.md
+!/check.rs
+!/build.sh
+!/run.sh
+!/probe.sh
+!/summary.py
