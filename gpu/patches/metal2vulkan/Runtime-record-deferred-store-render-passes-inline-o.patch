@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:18:15 +0800
+Subject: [PATCH] Runtime: record deferred-store render passes inline on
+ affected Mali r49p1
+
+On ARM Mali proprietary driver v1.r49p1 (0x0c401000, v1.r49p1-04eac0,
+reproduced on Xiaomi Pad 7S Pro / XRing O1 / Immortalis-G925), passes
+with discardable Memoryless attachments recorded into secondary command
+buffers that inherit a render pass (and execute inside a compatible
+twin render pass) can trigger a SIGSEGV (null pointer read at +0x18)
+inside libGLES_mali.so during primary vkEndCommandBuffer.
+
+Add DriverBug::SecondaryInRenderPass scoped to ARM_PROPRIETARY
+0x0c40_1000..0x0c40_1001 excluding the two verified-clean MediaTek
+03bet0 driverInfo builds (matching OptimalColorAfbc and
+DeclaredSharedHeapCoherence), and record both render-pass-object and
+dynamic-rendering deferred-store passes inline on the primary when the
+bug applies. Add M2V_SECONDARY_RENDER_PASS=0|1 as a runtime override
+for A/B testing and rollback (1 restores secondary recording, 0 forces
+inline recording). Bump RUNTIME_VERSION 2712 -> 2713 and update
+api_signatures.tsv, one_path, driver_bugs, and render_pass tests.
+
+Upstream-Status: Pending
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 24 ++++++++++++++++---
+ .../metal2vulkan-runtime/src/driver_bugs.rs   | 18 ++++++++++++++
+ crates/metal2vulkan-runtime/src/floor.rs      |  4 ++++
+ .../src/render_encoder.rs                     |  8 +++++--
+ .../src/tests/driver_bugs.rs                  | 22 +++++++++++++++++
+ .../src/tests/one_path.rs                     |  4 ++++
+ .../src/tests/render_pass.rs                  |  8 +++++--
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ crates/metal2vulkan/tests/api_signatures.tsv  |  1 +
+ 9 files changed, 83 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 6f85e337e59ff7aad3759ab831b31657edf546eb..7cc606018f86931c77e110c89e1ed2d17492b121 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -324,8 +324,11 @@ pub(crate) struct Core {
+     pub(crate) tile_image_color_read: bool,
+     /// Whether multisampled passes must use subpass inputs instead of tile reads.
+     avoid_multisample_tile_read: bool,
++    /// Whether a render pass object's first rendering may be recorded in a secondary command
++    /// buffer (`floor::DriverBug::SecondaryInRenderPass`).
++    pub(crate) secondary_in_render_pass: bool,
+     /// Whether a dynamic rendering may be recorded in a secondary command buffer
+-    /// (`floor::DriverBug::SecondaryInDynamicRendering`).
++    /// (`floor::DriverBug::SecondaryInDynamicRendering`, `floor::DriverBug::SecondaryInRenderPass`).
+     pub(crate) secondary_in_dynamic_rendering: bool,
+     /// Device creation enabled unified image layouts (`floor::Capabilities::unified_layouts`):
+     /// every image's home is the general layout, and a pass, blit, copy or staging write uses an
+@@ -1515,6 +1518,21 @@ impl Device {
+                 capabilities.driver_bugs
+             );
+         }
++        let secondary_override = match std::env::var("M2V_SECONDARY_RENDER_PASS").as_deref() {
++            Ok("0") => Some(false),
++            Ok("1") => Some(true),
++            _ => None,
++        };
++        let secondary_in_render_pass = secondary_override.unwrap_or(
++            !(capabilities.driver_bugs).contains(&floor::DriverBug::SecondaryInRenderPass),
++        );
++        let secondary_in_dynamic_rendering = secondary_override.unwrap_or(
++            !(capabilities.driver_bugs).contains(&floor::DriverBug::SecondaryInDynamicRendering)
++                && !(capabilities.driver_bugs).contains(&floor::DriverBug::SecondaryInRenderPass),
++        );
++        if let Some(enabled) = secondary_override {
++            eprintln!("metal2vulkan: M2V_SECONDARY_RENDER_PASS={}", u8::from(enabled));
++        }
+         let drawless_resolve = capabilities
+             .driver_bugs
+             .contains(&DriverBug::DrawlessResolve);
+@@ -1543,8 +1561,8 @@ impl Device {
+             loop_enable,
+             tile_image_color_read: capabilities.tile_image_color_read,
+             avoid_multisample_tile_read,
+-            secondary_in_dynamic_rendering: !(capabilities.driver_bugs)
+-                .contains(&floor::DriverBug::SecondaryInDynamicRendering),
++            secondary_in_render_pass,
++            secondary_in_dynamic_rendering,
+             unified_layouts: capabilities.unified_layouts,
+             raster_order: capabilities.raster_order,
+             raster_order_all: capabilities.raster_order && arm_proprietary,
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index a95988813347770ee3deb8118086972726afdb07..6ff561d8be7fa40618279a9bc20d10485454170e 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -318,6 +318,24 @@ const ROWS: &[Row] = rows! {
+         repro: "https://github.com/tiann/iDroid/pull/2258",
+         dies: "mali_declared_shared_heap_coherence_bug_range",
+     },
++    // ARM Mali proprietary driver (reproduced on Xiaomi Pad 7S Pro / XRing O1 / Immortalis-G925,
++    // driverVersion 0x0c401000, v1.r49p1-04eac0, Android 17): recording passes with discardable
++    // Memoryless attachments into secondary command buffers that inherit a render pass (and are
++    // executed inside a compatible twin render pass) triggers a SIGSEGV (null pointer read at
++    // +0x18) inside libGLES_mali.so during primary vkEndCommandBuffer. Record such passes inline
++    // on the primary across 0x0c401000 builds except verified-clean MediaTek 03bet0 builds,
++    // matching OptimalColorAfbc and DeclaredSharedHeapCoherence.
++    DriverBug {
++        bug: DriverBug::SecondaryInRenderPass,
++        driver: vk::DriverId::ARM_PROPRIETARY,
++        versions: 0x0c40_1000..0x0c40_1001,
++        driver_info_exclude: &[
++            "v1.r49p1-03bet0.4505ac1771886c7c25f13653ad4cdff7",
++            "v1.r49p1-03bet0.c0f33d10a97ee2595d667d16b43838fa",
++        ],
++        repro: "https://github.com/Flyme-theMoon/iDroid",
++        dies: "mali_secondary_in_render_pass_bug_range",
++    },
+ };
+ 
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 541b1c9770bd6aeb285dfd842a420615193bf8de..e6d8f79a8d151a48a9643730e4a2c9f5642c4423 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1479,6 +1479,10 @@ pub enum DriverBug {
+     /// A secondary command buffer that inherits a dynamic rendering leaves the driver's state
+     /// broken. Such passes record inline on the primary, with their ordinary stores.
+     SecondaryInDynamicRendering,
++    /// A secondary command buffer that inherits a render pass or dynamic rendering for deferred
++    /// memoryless stores faults the driver in `vkEndCommandBuffer`. Such passes record inline on
++    /// the primary, with their ordinary stores.
++    SecondaryInRenderPass,
+ }
+ 
+ /// No Metal counterpart: one item of the floor that a device lacks.
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 6657cb25637d14dda163e8cd367168a96d6ba46e..e3d3f59f8bba058bcc7af6192b5f83cab5b1c989 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -6488,8 +6488,12 @@ impl RenderCommandEncoder {
+             // The pass's first barrier goes into the primary, ahead of the rendering.
+             self.flush_away();
+             let secondary = if let Some(objects) = &self.pass.objects {
+-                let inheritance = objects.inheritance();
+-                self.building().secondary(&inheritance)?
++                if self.core.secondary_in_render_pass {
++                    let inheritance = objects.inheritance();
++                    self.building().secondary(&inheritance)?
++                } else {
++                    None
++                }
+             } else if self.core.secondary_in_dynamic_rendering {
+                 let mut rendering = self.pass.inheritance_rendering();
+                 let inheritance =
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 8c3123da0288bb68b91c161e6a31f84cf21dfa1d..b598a49cea64a653792a57fe14441e67928f15c0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -333,6 +333,7 @@ fn applying_reads_vulkan12_driver_info_exact() {
+     let mali_r49p1_bugs = vec![
+         DriverBug::OptimalColorAfbc,
+         DriverBug::DeclaredSharedHeapCoherence,
++        DriverBug::SecondaryInRenderPass,
+     ];
+ 
+     for verified in MALI_R49P1_03BET0_VERIFIED {
+@@ -420,6 +421,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+             &[
+                 DriverBug::OptimalColorAfbc,
+                 DriverBug::DeclaredSharedHeapCoherence,
++                DriverBug::SecondaryInRenderPass,
+             ]
+         } else {
+             rows_of(driver.driver_id, version)
+@@ -443,6 +445,26 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+     }
+ }
+ 
++#[test]
++fn mali_secondary_in_render_pass_bug_range() {
++    let mali = vk::DriverId::ARM_PROPRIETARY;
++    assert_eq!(applying_to(mali, 0x0c40_0fff, b""), Vec::<DriverBug>::new());
++    assert!(applying_to(mali, 0x0c40_1000, b"").contains(&DriverBug::SecondaryInRenderPass));
++    assert!(applying_to(mali, 0x0c40_1000, b"v1.r49p1-04eac0.5dab4809450bcc61e00bbf2e92574c71")
++        .contains(&DriverBug::SecondaryInRenderPass));
++    assert!(applying_to(mali, 0x0c40_1000, b"v1.r49p1-03bet0.deadbeef")
++        .contains(&DriverBug::SecondaryInRenderPass));
++    for verified in MALI_R49P1_03BET0_VERIFIED {
++        assert_eq!(
++            applying_to(mali, 0x0c40_1000, verified),
++            Vec::<DriverBug>::new()
++        );
++    }
++    assert_eq!(applying_to(mali, 0x0c40_1001, b""), Vec::<DriverBug>::new());
++    assert!(!applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000, b"")
++        .contains(&DriverBug::SecondaryInRenderPass));
++}
++
+ #[test]
+ fn panvk_optimal_color_afbc_bug() {
+     let bugs = applying_to(vk::DriverId::MESA_PANVK, 0, b"");
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 19f3de36c7e98a5a9926e50357e86a3e6e440621..968a258a7176bc63705122892dd50dc9204391a1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -103,6 +103,10 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/device.rs",
+         "if std::env::var_os(\"M2V_DUMP_SPIRV\").is_some() {",
+     ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "let secondary_override = match std::env::var(\"M2V_SECONDARY_RENDER_PASS\").as_deref() {",
++    ),
+     (
+         "metal2vulkan-runtime/src/device.rs",
+         "let driver_version = properties.properties.driver_version;",
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index 774255f81f436ed6b128269bd48614c0bfb6ef74..0328956c5bcd08f70379b85439555f2a997fb46e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -1066,10 +1066,14 @@ mod on_device {
+                     "{name}: memoryless scratch plain pass stays single-subpass"
+                 );
+             }
+-            // A driver whose dynamic renderings record inline keeps the ordinary stores.
++            // A driver whose render passes or dynamic renderings record inline keeps the ordinary stores.
+             assert_eq!(
+                 enc.stores_deferred(),
+-                device.core().secondary_in_dynamic_rendering || device.core().use_inputs(1),
++                if device.core().use_inputs(1) {
++                    device.core().secondary_in_render_pass
++                } else {
++                    device.core().secondary_in_dynamic_rendering
++                },
+                 "{name}: memoryless scratch plain pass keeps deferred stores after draw"
+             );
+             enc.end_encoding();
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index b6d4a6ea81ac222f4d0e4bc7b668cbdb583e16cb..2d190608585d18f66f56aff633f9fc2f244cd827 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2712;
++pub const RUNTIME_VERSION: u32 = 2713;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 18e3947eea7face80390ec8efa618b8cddfafae7..e186207ab9c1145cb506fa2c223327698ee110b3 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -9506,6 +9506,7 @@ variant	metal2vulkan-runtime::floor::DriverBug::OptimalColorAfbc	OptimalColorAfb
+ variant	metal2vulkan-runtime::floor::DriverBug::PipelineLibraries	PipelineLibraries
+ variant	metal2vulkan-runtime::floor::DriverBug::RasterOrderWrites	RasterOrderWrites
+ variant	metal2vulkan-runtime::floor::DriverBug::SecondaryInDynamicRendering	SecondaryInDynamicRendering
++variant	metal2vulkan-runtime::floor::DriverBug::SecondaryInRenderPass	SecondaryInRenderPass
+ variant	metal2vulkan-runtime::floor::IndirectCommandForm::Draws	Draws { most: u32, tessellation_stages: bool }
+ variant	metal2vulkan-runtime::floor::IndirectCommandForm::Generated	Generated(IndirectCommandLimits)
+ variant	metal2vulkan-runtime::floor::Missing::Extension	Extension(&'static CStr)

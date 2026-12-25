@@ -2,7 +2,7 @@
 
 目标是在 Xiaomi Pad 7S Pro 上稳定运行 macOS，再降低每帧内存复制和缓存维护成本。以系统 Vulkan 驱动为主线，保留 PanVK 作为独立兼容性课题。
 
-**第 00 项已完成双版本共存、迁移、覆盖更新和桌面登录验证。01～12 项 GPU 修复暂缓，已验收 0/12。** 第 00 项是独立的环境准备工作，不计入原有 12 项。下文的修复开关、分支和验收阈值均为建议。
+**第 00 项已完成双版本共存、迁移、覆盖更新和桌面登录验证。01～12 项（含新增 02b，共 13 项）中已完成修复实现 2/13（01、02，补丁已导出待验证），已验收 0/13。** 第 00 项是独立的环境准备工作，不计入主线 13 项。下文的修复开关、分支和验收阈值均为建议。
 
 - **设备与系统**　XRing O1 / Immortalis-G925，Android 17，HyperOS `OS4.0.6.0.XOTCNXM`，Mali `v1.r49p1`（`0x0c401000`）。
 - **代码基线**　`dev/xiaomi-pad-7s-pro` 的 `51020ec7`，与采样 APK `0.12.0-194-g873056e7` 的 GPU 代码一致。打补丁后的 reims-vgpu 为 `f732936`，metal2vulkan 为 `05f587d`。升级后重新记录版本和能力位。
@@ -10,23 +10,24 @@
 
 ## 执行顺序
 
-按下表从上到下推进。P0 解决运行中断，P1 改善启动和日常体验，P2 需要更多收益或兼容性证据，P3 留作长期评估。每项通过验收后再勾选。遇到暂时无法复现或缺少证据的项目，记录阻塞原因和恢复条件，保留未完成状态。
+按下表从上到下推进。P0 解决运行中断与严重画面异常，P1 改善启动和日常体验，P2 需要更多收益或兼容性证据，P3 留作长期评估。表中拆分**修复状态**与**验证状态**：代码改动、回退开关与本地编译/单测完成后勾选修复状态；**验证状态仅在经过手工验证及/或其他 AI 复审验证后才可勾选**。遇到暂时无法复现或缺少证据的项目，记录阻塞原因和恢复条件，保留未完成状态。
 
-| 顺序 | 优先级 | 综合难度 | 来源 | 工作项 | 主要验收信号 |
-| --- | --- | --- | --- | --- | --- |
-| 00 | 前置 | A | 方案二 | 原版与 PadLab 实验版共存 | 独立签名、独立安装、独立 macOS 副本，覆盖更新保留数据 |
-| 01 | P0 | A | A1 / B2 | Copied Heap 间接访问同步 | CPU 与 GPU 双向读写一致 |
-| 02 | P0 | A | A2 | Mali 结束命令缓冲时崩溃 | 正常结束命令缓冲，无同栈崩溃 |
-| 03 | P0 | A+～S | A1 | Shader 非法地址与资源生命周期 | 定位故障访问，压力测试无设备丢失 |
-| 04 | P1 | C | B1 | PanVK 创建期崩溃回退 | 避免重复崩溃，可恢复重试 |
-| 05 | P1 | D | B2 | 桌面分辨率和刷新率 | 找到画质与帧时间均可接受的配置 |
-| 06 | P1 | B | B2 | 细分内存和帧时间指标 | 能区分维护阶段和内存来源 |
-| 07 | P1 | A | B2 | Surface 填充、下载与副本扫描 | 每帧复制或比较量下降，图像正确 |
-| 08 | P2 | A+ | B2 | Shared Heap 缓存维护 | 减少多余维护，读写仍一致 |
-| 09 | P2 | B | B2 | IOSurface 文件映射登记 | 视图映射正确，明确净收益 |
-| 10 | P2 | S | B1 | PanVK 加载兼容性 | 独立创建设备并完成桌面回归 |
-| 11 | P3 | S | B2 | AHardwareBuffer 共享资源原型 | 实证减少复制且可回退 |
-| 12 | P3 | A+ | B2 | AFBC 与内存池策略复评 | 有证据才调整，否则维持现状 |
+| 顺序 | 优先级 | 综合难度 | 来源 | 工作项 | 修复状态 | 验证状态 | 主要验收信号 |
+| --- | --- | --- | --- | --- | :---: | :---: | --- |
+| 00 | 前置 | A | 方案二 | 原版与 PadLab 实验版共存 | [x] | [x] | 独立签名、独立安装、独立 macOS 副本，覆盖更新保留数据 |
+| 01 | P0 | A | A1 / B2 | Copied Heap 间接访问同步 | [x] | [ ] | CPU 与 GPU 双向读写一致 |
+| 02 | P0 | A | A2 | Mali 结束命令缓冲时崩溃 | [x] | [ ] | 正常结束命令缓冲，无同栈崩溃 |
+| 02b | P0 | A | 实机 / 上游 #4470 | 系统组件与动画黑块 | [ ] | [ ] | 01、02 验收后复测；系统 UI 与动画无黑块或色带 |
+| 03 | P0 | A+～S | A1 | Shader 非法地址与资源生命周期 | [ ] | [ ] | 定位故障访问，压力测试无设备丢失 |
+| 04 | P1 | C | B1 | PanVK 创建期崩溃回退 | [ ] | [ ] | 避免重复崩溃，可恢复重试 |
+| 05 | P1 | D | B2 | 桌面分辨率和刷新率 | [ ] | [ ] | 找到画质与帧时间均可接受的配置 |
+| 06 | P1 | B | B2 | 细分内存和帧时间指标 | [ ] | [ ] | 能区分维护阶段和内存来源 |
+| 07 | P1 | A | B2 | Surface 填充、下载与副本扫描 | [ ] | [ ] | 每帧复制或比较量下降，图像正确 |
+| 08 | P2 | A+ | B2 | Shared Heap 缓存维护 | [ ] | [ ] | 减少多余维护，读写仍一致 |
+| 09 | P2 | B | B2 | IOSurface 文件映射登记 | [ ] | [ ] | 视图映射正确，明确净收益 |
+| 10 | P2 | S | B1 | PanVK 加载兼容性 | [ ] | [ ] | 独立创建设备并完成桌面回归 |
+| 11 | P3 | S | B2 | AHardwareBuffer 共享资源原型 | [ ] | [ ] | 实证减少复制且可回退 |
+| 12 | P3 | A+ | B2 | AFBC 与内存池策略复评 | [ ] | [ ] | 有证据才调整，否则维持现状 |
 
 **难度评级**　综合考虑代码修改、根因定位和实机验证。优先级决定处理顺序，难度用于估算投入。
 
@@ -47,7 +48,7 @@
 | --- | --- | --- |
 | 诊断准备 | `feature/gpu-diagnostics` | 记录基线、地址、命令缓冲及必要计数 |
 | 同步正确性 | `feature/gpu-copied-coherence` | 01 |
-| 系统驱动稳定性 | `feature/gpu-mali-stability` | 02、03 |
+| 系统驱动稳定性 | `feature/gpu-mali-stability` | 02、02b、03 |
 | 启动回退 | `feature/gpu-driver-fallback` | 04 |
 | 性能优化 | `feature/gpu-memory-performance` | 05～09，逐项验证 |
 | 后续研究 | 按课题独立评估 | 10～12，不与主线实验混测 |
@@ -102,6 +103,7 @@ adb install --no-incremental -r build/padlab/padlab.apk
 
 ### 01 · Copied Heap 间接访问同步
 
+- [x] **修复状态（2026-12-25）**　已实现并导出补丁 [graphics-list-Copied-host-memory-and-pool-heaps-on-c.patch](../gpu/patches/reims-vgpu/graphics-list-Copied-host-memory-and-pool-heaps-on-c.patch)（`HEAP_OVER_HOST_MEMORY` / `HEAP_OVER_POOL` 改用 `heap.escaped_copy()`、`BUFFER_AT_OFFSET` 继承引用计数登记，提供回退开关 `REIMS_VGPU_COPIED_HEAP_ESCAPES=0`）；已通过宿主机 `copied::tests` 与 Android `aarch64` 编译检查。
 - [ ] **验收通过**　通过地址间接读写 Heap 子 Buffer 时，GPU 读到提交前 CPU 的最新写入，CPU 在完成后读到 GPU 的正确回写。多子分配、拆分提交、销毁重用和普通 Blit 均通过回归。
 
 **依据**　清单 B 的 macOS 样本中，95 次导入全部回退到 Copied，另有 85 次地址未固定、5 次在途地址对应的资源销毁记录。系统不支持 `VK_EXT_external_memory_host`，应用也不能打开 `/dev/udmabuf`。这些计数表明需要检查复制路径，尚不能证明它触发了 A1。
@@ -117,6 +119,7 @@ adb install --no-incremental -r build/padlab/padlab.apk
 
 ### 02 · Mali 在 vkEndCommandBuffer 崩溃
 
+- [x] **修复状态（2026-12-25）**　已实现并导出补丁 [Runtime-record-deferred-store-render-passes-inline-o.patch](../gpu/patches/metal2vulkan/Runtime-record-deferred-store-render-passes-inline-o.patch)（新增 `DriverBug::SecondaryInRenderPass`，按 `0x0c40_1000..0x0c40_1001` 排除两条已验证 MediaTek `03bet0` 构建，覆盖 `pass.objects` 与 dynamic rendering 双分支走 inline 录制，提供运行时开关 `M2V_SECONDARY_RENDER_PASS=0|1`）；已通过 `driver_bugs`、`one_path`、`api_signatures` 及双端编译检查。
 - [ ] **验收通过**　命中原可疑渲染路径，长时间运行无同栈 SIGSEGV，无新增黑块、闪烁或附件内容丢失，并记录带宽与帧时间变化。
 
 **依据**　清单 A 将约 544 秒后的崩溃定位到 Primary Command Buffer 的 `vkEndCommandBuffer`。清单 B 实测 `render_pass_inputs=true`、`raster_order=true`、`feedback_loop=false`。崩溃位置已经定位，Secondary Command Buffer 是否为诱因仍需验证。
@@ -129,6 +132,21 @@ adb install --no-incremental -r build/padlab/padlab.apk
 4. 若实验有效，先检查通用修复可能性。确需驱动规避时，依据实测版本、`driverInfo` 和复现范围限定生效条件，避免影响其他 Mali 设备。
 
 **回退**　逐个关闭实验选项，恢复原命令录制、命令池回收和时间戳策略。保留现有 AFBC 与 Shared 一致性保护。
+
+### 02b · 系统组件与动画黑块
+
+- [ ] **验收通过**　在完成 01、02 实机验证的基线上，操作 macOS 系统组件（菜单栏、控制中心、Dock、系统设置、半透明/毛玻璃与窗口缩放动画）无黑块、黑色色带或残影。若 01、02 生效后该问题已不再复现，记录对照观察结果即可视为解决并勾选验收；若仍复现，则排在 01、02 验收之后、第 03 项之前优先定位与修复。
+
+**依据**　实机进入 macOS 后，普通非系统应用窗口表现正常，但涉及系统组件和动画时容易出现黑块，与上游 Xiaomi Pad 7 Ultra / XRing O1 反馈的窗口合成黑块/色带（#4470 / #4473）及 Mali macOS 动画残影（#4059）特征吻合。当前不改代码，先随 01、02 验收复测确认是否已被顺带消除。
+
+**实施步骤**
+
+1. **随 01、02 验收复测（零代码改动）**　在 01、02 上机验证时同步测试系统组件和动画，结合 `M2V_SECONDARY_RENDER_PASS` 与 `REIMS_VGPU_COPIED_HEAP_ESCAPES` 开关对比表现。记录黑块形态（规则小方块 vs 边缘黑色色带/残影）、持续性（仅动画瞬间闪烁 vs 静止后残留），并在 macOS 辅助功能中临时切换“降低透明度”记录前后变化。若已完全不再复现，留档对照记录后结项。
+2. **排查 AFBC 规避的潜在盲区**　核对 `texture.rs:7385-7425`：当前 `OptimalColorAfbc` 仅匹配 `Bind::Pooled | Bind::Heap { .. }`，未覆盖系统动画与毛玻璃常用的 `Bind::Transient`（Memoryless 临时附件）；同时本机 `vk.json` 报告支持 `VK_EXT_image_compression_control`（`imageCompressionControl = 1`），当前走的是 `VK_IMAGE_COMPRESSION_DISABLED_EXT` 而非原始 PR #2258 的 `STORAGE | MUTABLE_FORMAT | EXTENDED_USAGE` 路径。若黑块复现，单变量分别验证将 `Bind::Transient` 纳入禁 AFBC，以及回退对比原始 `STORAGE` 路径。
+3. **排查局部裁剪与 Mali 原地读取屏障**　若 AFBC 对照无效，再单变量分别验证：临时关闭 `render_area_hint` 局部裁剪（`Narrow-render-pass-renderArea` / `honour-scissor-bounds`），以及对照关闭 `raster_order_all`（检查省略部分通道内屏障是否导致半透明/混合图层乱序）。
+4. **控制变量与范围限定**　所有排查均提供独立环境变量开关并逐项对照，避免干扰第 03 项的原始高分辨率复现条件；确认根因后按 `driver_bugs.rs` 的精确驱动版本与 `driverInfo` 规则限定范围。
+
+**回退**　关闭新增实验开关，恢复原 `OptimalColorAfbc`、局部裁剪与 `raster_order_all` 行为。
 
 ### 03 · Shader 非法地址与资源生命周期
 

@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 21:35:33 +0800
+Subject: [PATCH] Runtime: trace final Vulkan render areas on request
+
+M2V_TRACE_RENDER_AREA=1 logs the pre-alignment rectangle and the rectangle actually encoded for object and dynamic begins, alongside the reach, first colour ID and host time. This diagnostic does not change render state or request any timestamp queries.
+
+Upstream-Status: Pending
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       |  4 ++-
+ crates/metal2vulkan-runtime/src/pass_trace.rs | 28 +++++++++++++++++++
+ .../metal2vulkan-runtime/src/render_pass.rs   |  8 ++----
+ .../src/tests/one_path.rs                     |  5 ++++
+ 4 files changed, 39 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 1eeebb4a533ca430d19c61439d7d7cff06531823..68123b5c54dce17c0486789dba1b079a0fc6f4a7 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1635,8 +1635,9 @@ impl Pass {
+         };
+         let depth = self.depth.as_ref().map(|t| info(t, discard.depth));
+         let stencil = self.stencil.as_ref().map(|t| info(t, discard.stencil));
++        let requested = self.area_for_stores(discard);
+         let area = align_render_area(
+-            self.area_for_stores(discard),
++            requested,
+             vk::Extent2D {
+                 width: REACH,
+                 height: REACH,
+@@ -1654,6 +1655,7 @@ impl Pass {
+         if let Some(stencil) = &stencil {
+             info = info.stencil_attachment(stencil);
+         }
++        crate::pass_trace::render_area("dynamic", self, requested, info.render_area);
+         // SAFETY: as the caller states; the render area (`reach`) lies inside every attachment,
+         // and every draw's scissor inside Metal's area, which lies inside it; each attachment and
+         // resolve is a view of one level and the pass's layers of its image, at most the device's
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index 38ba70a4c6f2669b2a36fc2e76dc3f9a29a57b00..d23a56018260fd77e242166cb6b00cfc94fb81e0 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -29,6 +29,34 @@ pub(crate) struct Trace {
+     truncated: bool,
+ }
+ 
++/// Report the actual rectangle from each Vulkan begin, including resumes. Independent of
++/// timestamp sampling, so enabling this diagnostic never allocates queries or changes draws.
++pub(crate) fn render_area(path: &str, pass: &Pass, requested: vk::Rect2D, actual: vk::Rect2D) {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    if !*ENABLED.get_or_init(|| std::env::var("M2V_TRACE_RENDER_AREA").as_deref() == Ok("1")) {
++        return;
++    }
++    let [w, h] = pass.reach;
++    let first = pass
++        .colors
++        .first()
++        .and_then(Option::as_ref)
++        .map(|t| t.texture.gpu_resource_id().index);
++    let line = format!(
++        "m2v-area time={} path={path} reach={w}x{h} requested={},{}+{}x{} actual={},{}+{}x{} color0={first:?}\n",
++        times::host_time(),
++        requested.offset.x,
++        requested.offset.y,
++        requested.extent.width,
++        requested.extent.height,
++        actual.offset.x,
++        actual.offset.y,
++        actual.extent.width,
++        actual.extent.height,
++    );
++    let _ = std::io::stderr().lock().write_all(line.as_bytes());
++}
++
+ fn sampled() -> bool {
+     static STEP: OnceLock<usize> = OnceLock::new();
+     static NEXT: AtomicUsize = AtomicUsize::new(0);
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 174afc7cbf2b912e078d8891a96221dad68d6b45..3e85642fec826c2050650280081fc367c7d7a42d 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -1128,16 +1128,14 @@ impl Begun {
+         contents: vk::SubpassContents,
+     ) {
+         let held = &self.held;
+-        let area = crate::pass::align_render_area(
+-            pass.area_for_stores(discard),
+-            object.granularity,
+-            pass.reach,
+-        );
++        let requested = pass.area_for_stores(discard);
++        let area = crate::pass::align_render_area(requested, object.granularity, pass.reach);
+         let info = vk::RenderPassBeginInfo::default()
+             .render_pass(object.pass)
+             .framebuffer(held.framebuffer.framebuffer)
+             .render_area(area)
+             .clear_values(&self.clears);
++        crate::pass_trace::render_area("object", pass, requested, info.render_area);
+         let contents = vk::SubpassBeginInfo::default().contents(contents);
+         // SAFETY: as the caller states; the framebuffer was made with the pass's own object, which
+         // its twin is compatible with, of the pass's views; the render area is the framebuffer's.
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 968a258a7176bc63705122892dd50dc9204391a1..7dbcd27d8edbac5dbfbab2e5762883acc6d4b98d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -94,6 +94,11 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/pass_trace.rs",
+         "std::env::var(\"M2V_TRACE_PASSES\")",
+     ),
++    // Diagnostics only: report the render area after the rendering path is selected.
++    (
++        "metal2vulkan-runtime/src/pass_trace.rs",
++        "if !*ENABLED.get_or_init(|| std::env::var(\"M2V_TRACE_RENDER_AREA\").as_deref() == Ok(\"1\")) {",
++    ),
+     // Unified memory, decided by Vulkan's device type alone (rule 2).
+     (
+         "metal2vulkan-runtime/src/device.rs",

@@ -1,0 +1,828 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:18:14 +0800
+Subject: [PATCH] graphics: list Copied host-memory and pool heaps on context
+ escapes
+
+HEAP_OVER_HOST_MEMORY and HEAP_OVER_POOL previously only called
+heap.non_coherent_import() when registering context escapes, omitting
+heaps that fell back to a CPU-copied Shared block (Copied) on devices
+without VK_EXT_external_memory_host or /dev/udmabuf access. Because
+slab sub-buffers created with BUFFER_AT_OFFSET do not emit
+BUFFER_ESCAPED notes, indirect GPU-address reads and writes through
+argument buffers could skip copy-in, cache maintenance declarations,
+and completion merge-back.
+
+Use heap.escaped_copy() (covering both Copied and direct non-coherent
+imports, matching HEAP_OVER_PAGES) and keep the refcounted
+EscapedCopies entry alive across BUFFER_AT_OFFSET sub-buffers so
+destroying a heap before a live sub-buffer cannot drop the entry
+prematurely. Add REIMS_VGPU_COPIED_HEAP_ESCAPES=0 as a runtime
+rollback toggle to restore the legacy non_coherent_import()-only path,
+plus decoder and Vulkan tests covering indirect reads, writes, split
+commits, deduplication, and plain-blit skipping.
+
+Upstream-Status: Pending
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ .../src/core/testkit/impls/device.rs          |   5 +
+ .../src/core/testkit/impls/resource.rs        |   8 +
+ .../src/core/testkit/objects.rs               |  36 +++
+ .../src/rt_platform/buffer.rs                 | 290 +++++++++++++++++
+ .../reims-vgpu/src/graphics/decode/escape.rs  | 292 +++++++++++++++++-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |  21 +-
+ 6 files changed, 644 insertions(+), 8 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
+index f06e1d0e9c5bd3eca132895f9efcc5880898fece..0bc68819e711db46d90eed707ebc3f3067eefa53 100644
+--- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
++++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
+@@ -906,6 +906,8 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
+                     gpu_address: (w.kept_pin(pinned)).unwrap_or_else(|| w.alloc_gpu_va(size)),
+                     mem,
+                     over_host_memory: false,
++                    escaped_copy: None,
++                    non_coherent_import: None,
+                     deallocator: None,
+                     common: common(w, None),
+                 })))
+@@ -938,6 +940,7 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
+                 Arg::val(desc),
+             ],
+             |w| {
++                let (escaped_copy, non_coherent_import) = w.make_host_heap_escape();
+                 Some(w.new_obj::<kind::Heap>(Model::Heap(HeapModel {
+                     size,
+                     heap_type,
+@@ -945,6 +948,8 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
+                     gpu_address: (w.host_memory_va(pinned)).unwrap_or_else(|| w.alloc_gpu_va(size)),
+                     mem: None,
+                     over_host_memory: true,
++                    escaped_copy,
++                    non_coherent_import,
+                     deallocator,
+                     common: common(w, None),
+                 })))
+diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
+index 96c7610d04930fc481e440f4eb1cab708c748ea1..3190410ab0a71894439924342a5ab0e01a87188f 100644
+--- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
+@@ -952,6 +952,14 @@ impl Heap<FakePlatform> for Fk<kind::Heap> {
+     fn storage_mode(&self) -> u64 {
+         self.heap(|m| m.options.wrapping_shr(4) & 0xf)
+     }
++
++    fn escaped_copy(&self) -> Option<crate::core::platform::command::EscapedCopy> {
++        self.heap(|m| m.escaped_copy.clone())
++    }
++
++    fn non_coherent_import(&self) -> Option<crate::core::platform::command::EscapedCopy> {
++        self.heap(|m| m.non_coherent_import.clone())
++    }
+ }
+ 
+ impl SamplerState for Fk<kind::SamplerState> {
+diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/objects.rs b/crates/reims-vgpu-vulkan/src/core/testkit/objects.rs
+index 54ca9e0eb877affb1491fcdaf8b784552352bfa8..1f5f19d53b86bae9c4ad39d20a24758b3effa7ef 100644
+--- a/crates/reims-vgpu-vulkan/src/core/testkit/objects.rs
++++ b/crates/reims-vgpu-vulkan/src/core/testkit/objects.rs
+@@ -366,6 +366,10 @@ pub struct HeapModel {
+     pub mem: Option<Arc<RawRegion>>,
+     /// Whether it lies over the caller's memory.
+     pub over_host_memory: bool,
++    /// Optional simulated platform copy or non-coherent import handle for `Heap::escaped_copy`.
++    pub escaped_copy: Option<crate::core::platform::command::EscapedCopy>,
++    /// Optional simulated direct non-coherent import handle for `Heap::non_coherent_import`.
++    pub non_coherent_import: Option<crate::core::platform::command::EscapedCopy>,
+     /// A heap over host memory's deallocator, run when the heap dies.
+     pub deallocator: Option<NoCopyDeallocator>,
+     /// Common resource state.
+@@ -1192,6 +1196,10 @@ pub struct World {
+     /// Whether the memory over host pages can be taken again at its address
+     /// ([`World::give_import_captures`]).
+     captures_imports: AtomicBool,
++    /// Simulated escape backing for `new_heap_over_host_memory`: 0 = direct coherent (none),
++    /// 1 = CPU-copied (`escaped_copy` only), 2 = direct non-coherent (`escaped_copy` and
++    /// `non_coherent_import`).
++    host_heap_escape: std::sync::atomic::AtomicU8,
+     /// What a buffer answers of whether a texture lies in place over it
+     /// ([`World::answer_in_place`]).
+     in_place: Mutex<Option<bool>>,
+@@ -1332,6 +1340,7 @@ impl World {
+             fresh_never_in_place: Mutex::new((None, Vec::new())),
+             pins_drop: AtomicBool::new(false),
+             captures_imports: AtomicBool::new(false),
++            host_heap_escape: std::sync::atomic::AtomicU8::new(0),
+             in_place: Mutex::new(None),
+             pins_dropped: AtomicU64::new(0),
+             prepared: Mutex::new(Vec::new()),
+@@ -1435,6 +1444,33 @@ impl World {
+         self.captures_imports.store(on, Ordering::SeqCst);
+     }
+ 
++    /// Configures simulated escape handles on heaps created via `new_heap_over_host_memory`:
++    /// `0` = none (coherent direct import), `1` = CPU copy (`escaped_copy` alone),
++    /// `2` = direct non-coherent import (both `escaped_copy` and `non_coherent_import`).
++    pub fn set_host_heap_escape_mode(&self, mode: u8) {
++        self.host_heap_escape.store(mode, Ordering::SeqCst);
++    }
++
++    /// Returns `(escaped_copy, non_coherent_import)` for a newly created host-memory heap.
++    pub fn make_host_heap_escape(
++        &self,
++    ) -> (
++        Option<crate::core::platform::command::EscapedCopy>,
++        Option<crate::core::platform::command::EscapedCopy>,
++    ) {
++        match self.host_heap_escape.load(Ordering::SeqCst) {
++            1 => {
++                let token: crate::core::platform::command::EscapedCopy = Arc::new(());
++                (Some(token), None)
++            }
++            2 => {
++                let token: crate::core::platform::command::EscapedCopy = Arc::new(());
++                (Some(Arc::clone(&token)), Some(token))
++            }
++            _ => (None, None),
++        }
++    }
++
+     /// Has the buffers answer `answer` from now on where they are asked whether a texture would
+     /// lie in place over them ([`Buffer::texture_lies_in_place`]), and `None` at first.
+     ///
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index ce6efdb82bda03e10128da18fc9e7184b0738a86..488addf737f1eb462323b2b60a16ffcddbbbfd2b 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -9872,4 +9872,294 @@ mod tests {
+         // SAFETY: deallocator ran; matches `alloc_zeroed`.
+         unsafe { std::alloc::dealloc(memory, layout) };
+     }
++
++    /// A placement heap over host memory that falls back to a CPU copy (`Copied`) exposes its copy
++    /// via `Heap::escaped_copy` (while `non_coherent_import` is `None`). Once listed on its
++    /// context's `EscapedCopies` (deduplicated across sub-buffers placed via
++    /// `new_buffer_of_length`):
++    /// - an unrelated plain blit skips scanning/syncing the heap copy;
++    /// - direct blit reads from a sub-buffer see CPU writes;
++    /// - an unbound indirect read (`sum_args`, `reads_unbound`) copies in the latest CPU writes to
++    ///   multiple sub-buffers reached only through an argument buffer, without merging back;
++    /// - an unbound indirect write (`render_argwrite`, `writes_unbound`) copies in and merges back;
++    /// - a split command buffer (`CommandBuffer::split`) propagates `escapes` across parts; and
++    /// - destroying the heap, sub-buffers and `EscapedCopies` runs the deallocator cleanly.
++    #[test]
++    fn a_copied_heap_sub_buffer_reached_by_address_is_synced_on_vulkan() {
++        use crate::core::platform::command::EscapedCopies;
++        use crate::core::platform::render::RenderEncoder as _;
++        use crate::core::platform::resource::Heap as _;
++        use crate::core::platform::types::{CommandBufferStatus, NsRange};
++        use crate::core::platform::values::HeapDesc;
++
++        let platform = RtPlatform::new();
++        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
++        let on = OnFault::Return;
++        let queue = device.new_command_queue().expect("a command queue");
++        let (sum_args, argwrite) = unbound_pipelines(&device);
++        let len: usize = 0x10000;
++        let layout = Layout::from_size_align(len, 0x10000).expect("a layout");
++        // SAFETY: non-zero layout; freed only after `deallocator` runs below.
++        let memory = unsafe { std::alloc::alloc_zeroed(layout) };
++        assert!(!memory.is_null());
++        // SAFETY: `memory` is `len` zeroed bytes owned by this test until `deallocator` runs.
++        unsafe { memory.write_bytes(0x11, len) };
++        let pages = HostPtr::from_ptr(memory);
++        let freed = Arc::new(AtomicBool::new(false));
++        let done = Arc::clone(&freed);
++        let deallocator: NoCopyDeallocator = Box::new(move || done.store(true, Ordering::Release));
++        let desc = HeapDesc {
++            size: len.to_u64(),
++            heap_type: 1, // MTLHeapTypePlacement
++            options: vec![OptionSet::ResourceOptions(0)],
++            pinned_gpu_address: None,
++            pin_block: None,
++        };
++        let copied_before = counted(IMPORTS_COPIED);
++        // SAFETY: `memory` stays allocated until `deallocator` runs after the heap drops.
++        let bytes = unsafe { HostRange::new(pages, len.to_u64()) };
++        POINTER_REFUSED.set(true);
++        let made = device.new_heap_over_host_memory(bytes, &desc, Some(deallocator));
++        POINTER_REFUSED.set(false);
++        let heap = made
++            .expect("never a raise")
++            .heap
++            .expect("a copied heap over host memory");
++        assert_eq!(counted(IMPORTS_COPIED), copied_before + 1);
++        assert!(
++            heap.non_coherent_import().is_none(),
++            "copied heap is not a direct non-coherent import"
++        );
++        let heap_escape = heap.escaped_copy().expect("copied heap has escaped_copy");
++
++        let b0 = heap
++            .new_buffer_of_length(0x1000, 0, 0)
++            .expect("never a raise")
++            .expect("sub-buffer at offset 0");
++        let b1 = heap
++            .new_buffer_of_length(0x1000, 0, 0x1000)
++            .expect("never a raise")
++            .expect("sub-buffer at offset 0x1000");
++        let copy_ptr = HostPtr::from_ptr(
++            b0.rt()
++                .contents()
++                .expect("rt mapping of the copied heap")
++                .as_ptr(),
++        );
++        assert_ne!(copy_ptr, pages);
++
++        let escapes = EscapedCopies::default();
++        escapes.add(&heap_escape);
++        escapes.add(&b0.escaped_copy().expect("b0 copy"));
++        escapes.add(&b1.escaped_copy().expect("b1 copy"));
++        assert_eq!(escapes.len(), 1, "heap and sub-buffers deduplicate");
++
++        // Initialize chunk bases via a declaring write use on b0 and b1.
++        compute_and_wait(
++            &queue,
++            vec![ComputeCmd::UseResources {
++                resources: &[
++                    Some(crate::core::platform::blit::ResourceRef::Buffer(&b0)),
++                    Some(crate::core::platform::blit::ResourceRef::Buffer(&b1)),
++                ],
++                usage: 3,
++            }],
++        );
++
++        // 1. Plain blit on an unrelated buffer skips scanning/syncing the escaped Copied heap.
++        let other = device
++            .new_buffer_of_length(on, 64, 0)
++            .expect("never a raise")
++            .expect("other buffer");
++        // SAFETY: inside `pages` and `copy_ptr`, no command buffer in flight.
++        unsafe {
++            pages.as_ptr::<u8>().write_bytes(0x22, 64);
++            pages.wrapping_add(0x1000).as_ptr::<u8>().write_bytes(0x44, 64);
++            copy_ptr
++                .wrapping_add(128)
++                .as_ptr::<u8>()
++                .write_bytes(0x33, 64);
++        }
++        blit_and_wait_of(
++            &queue,
++            Some(&escapes),
++            vec![BlitCmd::FillBuffer {
++                buffer: &other,
++                range: NsRange::new(0, 64),
++                value: 0x55,
++            }],
++        );
++        assert_eq!(read(other.contents(), 64), [0x55; 64]);
++        assert_ne!(
++            read(copy_ptr, 64),
++            [0x22; 64],
++            "plain blit skips escaped heap copy-in"
++        );
++        assert_ne!(
++            read(pages.wrapping_add(128), 64),
++            [0x33; 64],
++            "plain blit skips escaped heap merge-back"
++        );
++
++        // 2. Unbound indirect read (`reads_unbound && !writes_unbound`) copies in both sub-buffers
++        //    through `escapes`, without merging back.
++        let args = private_bytes(
++            &device,
++            &queue,
++            &[b0.gpu_address().to_le_bytes(), b1.gpu_address().to_le_bytes()].concat(),
++        );
++        let private_out = device
++            .new_buffer_of_length(on, 16, 0x20)
++            .expect("never a raise")
++            .expect("private out");
++        dispatch_sum_args_private(&queue, &sum_args, &args, &private_out, Some(&escapes));
++        assert_eq!(
++            read(copy_ptr, 64),
++            [0x22; 64],
++            "unbound read copies in sub-buffer 0"
++        );
++        assert_eq!(
++            read(copy_ptr.wrapping_add(0x1000), 64),
++            [0x44; 64],
++            "unbound read copies in sub-buffer 1"
++        );
++        assert_ne!(
++            read(pages.wrapping_add(128), 64),
++            [0x33; 64],
++            "unbound read does not merge back"
++        );
++
++        // 3. Direct blit out of a sub-buffer sees a subsequent CPU write.
++        // SAFETY: no command buffer in flight.
++        unsafe { pages.as_ptr::<u8>().write_bytes(0x66, 64) };
++        let readback = device
++            .new_buffer_of_length(on, 64, 0)
++            .expect("never a raise")
++            .expect("readback");
++        blit_and_wait(
++            &queue,
++            vec![BlitCmd::CopyBufferToBuffer {
++                source_buffer: Some(&b0),
++                source_offset: 0,
++                destination_buffer: Some(&readback),
++                destination_offset: 0,
++                size: 64,
++            }],
++        );
++        assert_eq!(read(readback.contents(), 64), [0x66; 64]);
++
++        // 4. Split commit (`CommandBuffer::split`) propagates `escapes` to the second part and
++        //    an unbound write (`writes_unbound`) syncs both ways (copy-in + merge-back).
++        // SAFETY: no command buffer in flight.
++        unsafe {
++            pages.as_ptr::<u8>().write_bytes(0x77, 64);
++            copy_ptr
++                .wrapping_add(0x1080)
++                .as_ptr::<u8>()
++                .write_bytes(0x88, 64);
++        }
++        let (written_tex, write_args, write_pass) =
++            argwrite_private_setup(&platform, &device, &queue);
++        let part1 = queue
++            .command_buffer(on)
++            .expect("never a raise")
++            .expect("part 1");
++        part1.reaches_escaped(&escapes);
++        let blit = part1
++            .blit_encoder(on)
++            .expect("never a raise")
++            .expect("blit encoder");
++        assert_eq!(
++            blit.encode(
++                on,
++                BlitCmd::FillBuffer {
++                    buffer: &other,
++                    range: NsRange::new(0, 64),
++                    value: 0x99,
++                },
++            ),
++            Ok(crate::core::platform::Encoded::RECORDED)
++        );
++        assert_eq!(
++            blit.encode(on, BlitCmd::EndEncoding),
++            Ok(crate::core::platform::Encoded::RECORDED)
++        );
++        let part2 = part1
++            .split(on)
++            .expect("never a raise")
++            .expect("split produces part 2");
++        let render = part2
++            .render_encoder(on, &write_pass)
++            .expect("never a raise")
++            .expect("render encoder");
++        let declared = [Some(crate::core::platform::blit::ResourceRef::Texture(
++            &written_tex,
++        ))];
++        for cmd in [
++            crate::core::platform::render::RenderCmd::UseResources {
++                resources: &declared,
++                usage: 2,
++            },
++            crate::core::platform::render::RenderCmd::SetRenderPipelineState {
++                pipeline_state: Some(&argwrite),
++            },
++            crate::core::platform::render::RenderCmd::SetFragmentBuffers {
++                buffers: &[Some(&write_args)],
++                offsets: &[0],
++                range: NsRange::new(0, 1),
++            },
++            crate::core::platform::render::RenderCmd::DrawPrimitives {
++                primitive_type: 3,
++                vertex_start: 0,
++                vertex_count: 3,
++            },
++            crate::core::platform::render::RenderCmd::EndEncoding,
++        ] {
++            assert_eq!(
++                render.encode(on, cmd),
++                Ok(crate::core::platform::Encoded::RECORDED)
++            );
++        }
++        assert_eq!(part2.commit(on), Ok(()));
++        assert_eq!(part1.wait_until_completed(on), Ok(()));
++        assert_eq!(part2.wait_until_completed(on), Ok(()));
++        assert_eq!(part2.status(), CommandBufferStatus::COMPLETED);
++        assert_eq!(
++            read(copy_ptr, 64),
++            [0x77; 64],
++            "split part 2 copied in CPU write to sub-buffer 0"
++        );
++        assert_eq!(
++            read(pages.wrapping_add(0x1080), 64),
++            [0x88; 64],
++            "split part 2 merged back GPU write to sub-buffer 1"
++        );
++
++        // 5. Destroy and release: deallocator runs once all references drop.
++        drop((
++            escapes,
++            heap_escape,
++            b0,
++            b1,
++            heap,
++            part1,
++            part2,
++            args,
++            private_out,
++            readback,
++            other,
++            written_tex,
++            write_args,
++            write_pass,
++            sum_args,
++            argwrite,
++            queue,
++        ));
++        assert!(
++            waits_for(|| freed.load(Ordering::Acquire)),
++            "deallocator ran once copied heap and sub-buffers dropped"
++        );
++        // SAFETY: deallocator ran; matches `alloc_zeroed`.
++        unsafe { std::alloc::dealloc(memory, layout) };
++    }
+ }
+diff --git a/crates/reims-vgpu/src/graphics/decode/escape.rs b/crates/reims-vgpu/src/graphics/decode/escape.rs
+index 8f8070bcd78732fbe50918afd9db7aa6a602967d..97cf501f1786a4b3c5d6a60f7f5313b32e7333f2 100644
+--- a/crates/reims-vgpu/src/graphics/decode/escape.rs
++++ b/crates/reims-vgpu/src/graphics/decode/escape.rs
+@@ -60,7 +60,7 @@ use reims_vgpu_vulkan::answer::{Counter, count_kind};
+ use reims_vgpu_vulkan::core::num::ToU64 as _;
+ use reims_vgpu_vulkan::core::platform::Platform;
+ use reims_vgpu_vulkan::core::platform::command::{EscapedCopies, EscapedCopy};
+-use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
++use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, Heap as _};
+ use reims_vgpu_vulkan::recorder;
+ 
+ use super::tables::Entry;
+@@ -99,6 +99,74 @@ static ESCAPED_COPY_COMMITS_COUNTER: Counter = Counter::new(ESCAPED_COPY_COMMITS
+ /// logged, the rest counted.
+ static COMMIT_LOGGED: AtomicBool = AtomicBool::new(false);
+ 
++/// Environment variable controlling whether `HEAP_OVER_HOST_MEMORY` and `HEAP_OVER_POOL` register
++/// CPU-copied heaps (`Heap::escaped_copy`) on their context's [`EscapedCopies`]. Enabled by
++/// default; set to `0` or `false` to restore the legacy `Heap::non_coherent_import`-only path.
++pub(crate) const COPIED_HEAP_ESCAPES_ENV: &str = "REIMS_VGPU_COPIED_HEAP_ESCAPES";
++
++/// Cached result of [`COPIED_HEAP_ESCAPES_ENV`].
++static COPIED_HEAP_ESCAPES: OnceLock<bool> = OnceLock::new();
++
++/// Whether this process logged the first host-memory or pool heap listed on its context's
++/// [`EscapedCopies`].
++static HEAP_ESCAPE_LOGGED: AtomicBool = AtomicBool::new(false);
++
++/// Whether `HEAP_OVER_HOST_MEMORY` and `HEAP_OVER_POOL` should list CPU-copied heaps alongside
++/// direct non-coherent imports ([`COPIED_HEAP_ESCAPES_ENV`]).
++fn copied_heap_escapes_enabled() -> bool {
++    *COPIED_HEAP_ESCAPES.get_or_init(|| {
++        let enabled = match std::env::var(COPIED_HEAP_ESCAPES_ENV) {
++            Ok(val) => !matches!(val.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
++            Err(_) => true,
++        };
++        if !enabled {
++            log::info!(
++                target: "reims_vgpu::graphics",
++                "{COPIED_HEAP_ESCAPES_ENV}=0: keeping legacy non-coherent-import-only escape \
++                 registration for HEAP_OVER_HOST_MEMORY and HEAP_OVER_POOL"
++            );
++        }
++        enabled
++    })
++}
++
++/// The escaped copy or non-coherent import of a `HEAP_OVER_HOST_MEMORY` / `HEAP_OVER_POOL` heap
++/// to register on its context's [`EscapedCopies`], respecting [`COPIED_HEAP_ESCAPES_ENV`].
++pub(super) fn heap_escaped_copy<P: Platform>(heap: &P::Heap) -> Option<EscapedCopy> {
++    heap_escaped_copy_with::<P>(heap, copied_heap_escapes_enabled())
++}
++
++/// [`heap_escaped_copy`] parameterised by `include_copied`, for deterministic unit tests.
++pub(super) fn heap_escaped_copy_with<P: Platform>(
++    heap: &P::Heap,
++    include_copied: bool,
++) -> Option<EscapedCopy> {
++    if include_copied {
++        heap.escaped_copy()
++    } else {
++        heap.non_coherent_import()
++    }
++}
++
++/// Lists `copy` for host-memory or pool heap `obj_id` on `context`'s `escapes`, logging once per
++/// process.
++pub(super) fn list_heap_copy(
++    escapes: &EscapedCopies,
++    copy: EscapedCopy,
++    obj_id: u64,
++    context: u32,
++) -> Listed {
++    if !HEAP_ESCAPE_LOGGED.swap(true, Ordering::Relaxed) {
++        log::info!(
++            target: "reims_vgpu::graphics",
++            "host-memory/pool heap {obj_id:#x} (context {context}) lies over a platform copy or \
++             non-coherent import: listed on its context's escaped copies (logged once; set \
++             {COPIED_HEAP_ESCAPES_ENV}=0 to restore legacy non-coherent-import-only registration)"
++        );
++    }
++    Listed::new(escapes, copy)
++}
++
+ /// Whether this process logged an escape by each act of [`ESCAPED_BY`], at its index: the first
+ /// is logged, the rest counted.
+ static LOGGED: [AtomicBool; ESCAPED_BY.len()] =
+@@ -168,6 +236,13 @@ impl Listed {
+     }
+ }
+ 
++impl Clone for Listed {
++    /// One more live object over the same escaped copy (refcounted in [`EscapedCopies`]).
++    fn clone(&self) -> Self {
++        Self::new(&self.escapes, Arc::clone(&self.copy))
++    }
++}
++
+ impl Drop for Listed {
+     /// The object gone: its copy off its process's escaped copies.
+     fn drop(&mut self) {
+@@ -1354,4 +1429,219 @@ mod tests {
+             .collect();
+         assert_eq!(escapes, [&escape(ten), &escape(eleven), &escape(twenty)]);
+     }
++
++    /// `HEAP_OVER_HOST_MEMORY` and `HEAP_OVER_POOL` over a CPU-copied heap (`escaped_copy` = Some,
++    /// `non_coherent_import` = None) register on their context's `EscapedCopies`, deduplicate
++    /// across `BUFFER_AT_OFFSET` sub-buffers, stay listed if the heap is destroyed before a live
++    /// sub-buffer, and leave once both heap and sub-buffers are destroyed. Direct coherent heaps
++    /// list nothing, and disabling copied heap escapes (`include_copied = false`) restores
++    /// `non_coherent_import`-only selection.
++    #[test]
++    fn a_copied_heap_over_host_memory_and_pool_lists_and_deduplicates_sub_buffers() {
++        use std::sync::mpsc;
++        use std::time::Duration;
++
++        use reims_vgpu_graphics::wire::{
++            RGFX_CMD_BUFFER_AT_OFFSET, RGFX_CMD_HEAP_OVER_HOST_MEMORY, RGFX_CMD_HEAP_OVER_POOL,
++            RGFX_CONTEXT_OBJ_ID_SHIFT, RgfxBufferAtOffset, RgfxHeapOverHostMemory,
++        };
++        use reims_vgpu_vulkan::core::platform::os::Clock as _;
++        use reims_vgpu_vulkan::core::testkit::FakePlatform;
++
++        use super::super::HEAP_PAGE;
++        use crate::pool::{BlockSource, HostBlocks, Pool as SharedPool, PoolConfig, PoolHost};
++
++        let mut r = rig(16);
++        let listed = |r: &Rig, ctx: u32| r.dec.escapes(ctx).map_or(0, |e| e.len());
++        let host_heap = |obj_id: u64, region_offset: u64| RgfxHeapOverHostMemory {
++            header: header(RGFX_CMD_HEAP_OVER_HOST_MEMORY),
++            obj_id,
++            gpu_address: 0,
++            region_offset,
++            size_bytes: HEAP_PAGE,
++            options: 0,
++            heap_type: 1, // MTLHeapTypePlacement
++        };
++        let sub_buf = |obj_id: u64, heap_obj_id: u64, offset: u64| RgfxBufferAtOffset {
++            header: header(RGFX_CMD_BUFFER_AT_OFFSET),
++            obj_id,
++            heap_obj_id,
++            offset,
++            length: 0x400,
++            options: 0,
++            reserved_34: 0,
++        };
++        let destroy = |obj_id: u64| RgfxObjectDestroy {
++            header: header(RGFX_CMD_OBJECT_DESTROY),
++            obj_id,
++        };
++
++        // 1. Direct coherent heap (mode 0): lists nothing.
++        r.dec.shared.platform.world().set_host_heap_escape_mode(0);
++        assert_eq!(
++            r.dec
++                .decode(&r.device, host_heap(100, BLOCK + 0x10000).as_bytes())
++                .unwrap(),
++            Ok(())
++        );
++        assert_eq!(listed(&r, 0), 0, "coherent heap needs no escape entry");
++        assert_eq!(
++            r.dec.decode(&r.device, destroy(100).as_bytes()).unwrap(),
++            Ok(())
++        );
++
++        // 2. Copied heap (mode 1: escaped_copy = Some, non_coherent_import = None).
++        r.dec.shared.platform.world().set_host_heap_escape_mode(1);
++        assert_eq!(
++            r.dec
++                .decode(&r.device, host_heap(110, BLOCK + 0x20000).as_bytes())
++                .unwrap(),
++            Ok(())
++        );
++        assert_eq!(listed(&r, 0), 1, "copied HEAP_OVER_HOST_MEMORY is listed");
++        {
++            let Some(ObjHandle::Heap(heap)) = r.dec.object(110) else {
++                panic!("heap 110 missing");
++            };
++            assert!(
++                heap_escaped_copy_with::<FakePlatform>(heap, true).is_some(),
++                "enabled mode returns copied heap"
++            );
++            assert!(
++                heap_escaped_copy_with::<FakePlatform>(heap, false).is_none(),
++                "rollback mode omits copied heap"
++            );
++        }
++        // Multiple sub-buffers deduplicate to a single entry in EscapedCopies.
++        assert_eq!(
++            r.dec
++                .decode(&r.device, sub_buf(111, 110, 0).as_bytes())
++                .unwrap(),
++            Ok(())
++        );
++        assert_eq!(
++            r.dec
++                .decode(&r.device, sub_buf(112, 110, 0x1000).as_bytes())
++                .unwrap(),
++            Ok(())
++        );
++        assert_eq!(listed(&r, 0), 1, "sub-buffers deduplicate on heap copy");
++        // Destroy sub-buffer 111, then destroy heap 110 while sub-buffer 112 still lives.
++        assert_eq!(
++            r.dec.decode(&r.device, destroy(111).as_bytes()).unwrap(),
++            Ok(())
++        );
++        assert_eq!(listed(&r, 0), 1);
++        assert_eq!(
++            r.dec.decode(&r.device, destroy(110).as_bytes()).unwrap(),
++            Ok(())
++        );
++        assert_eq!(
++            listed(&r, 0),
++            1,
++            "live sub-buffer keeps heap copy listed after heap destroy"
++        );
++        assert_eq!(
++            r.dec.decode(&r.device, destroy(112).as_bytes()).unwrap(),
++            Ok(())
++        );
++        assert_eq!(
++            listed(&r, 0),
++            0,
++            "copy leaves escapes once heap and all sub-buffers are destroyed"
++        );
++
++        // 3. Direct non-coherent import (mode 2): both enabled and rollback modes list it.
++        r.dec.shared.platform.world().set_host_heap_escape_mode(2);
++        assert_eq!(
++            r.dec
++                .decode(&r.device, host_heap(120, BLOCK + 0x30000).as_bytes())
++                .unwrap(),
++            Ok(())
++        );
++        assert_eq!(listed(&r, 0), 1);
++        {
++            let Some(ObjHandle::Heap(heap)) = r.dec.object(120) else {
++                panic!("heap 120 missing");
++            };
++            assert!(heap_escaped_copy_with::<FakePlatform>(heap, true).is_some());
++            assert!(heap_escaped_copy_with::<FakePlatform>(heap, false).is_some());
++        }
++        assert_eq!(
++            r.dec.decode(&r.device, destroy(120).as_bytes()).unwrap(),
++            Ok(())
++        );
++        assert_eq!(listed(&r, 0), 0);
++
++        // 4. HEAP_OVER_POOL over a Copied heap (mode 1) in context 1.
++        r.dec.shared.platform.world().set_host_heap_escape_mode(1);
++        let source = Arc::new(HostBlocks::new());
++        let (added, adds) = mpsc::channel();
++        let host = PoolHost {
++            add: Arc::new(move |at, _, _| {
++                let _ = added.send(at);
++            }),
++            remove: Arc::new(|_, _| {}),
++        };
++        let clock = Arc::clone(&r.dec.shared.platform);
++        let now = Box::new(move || clock.clock().now_mono());
++        let range = PoolConfig {
++            physical_address: 52 << 30,
++            physical_length: 4 << 30,
++        };
++        let blocks = Arc::clone(&source) as Arc<dyn BlockSource>;
++        let shared_pool = SharedPool::new(range, None, host, now, blocks).expect("a pool");
++        let ledger = shared_pool.ledger();
++        assert!(ledger.keep_headroom());
++        let at = adds.recv_timeout(Duration::from_secs(60)).expect("a piece");
++        shared_pool.added(at).unwrap();
++        let (taken, takes) = mpsc::channel();
++        ledger
++            .take(1, 0x1_0000, Box::new(move |block| {
++                let _ = taken.send(block);
++            }))
++            .unwrap();
++        let block = takes
++            .recv_timeout(Duration::from_secs(60))
++            .unwrap()
++            .expect("a block");
++        r.dec.set_pool(ledger);
++        r.dec.set_context(Some(1));
++        let of_1 = |n: u64| (1 << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
++        let pool_heap = RgfxHeapOverHostMemory {
++            header: header(RGFX_CMD_HEAP_OVER_POOL),
++            obj_id: of_1(130),
++            gpu_address: block.gpu_address,
++            region_offset: block.offset,
++            size_bytes: 0x1_0000,
++            options: 0,
++            heap_type: 1,
++        };
++        assert_eq!(
++            r.dec.decode(&r.device, pool_heap.as_bytes()).unwrap(),
++            Ok(())
++        );
++        assert_eq!(listed(&r, 1), 1, "copied HEAP_OVER_POOL is listed");
++        assert_eq!(
++            r.dec
++                .decode(&r.device, sub_buf(of_1(131), of_1(130), 0x1000).as_bytes())
++                .unwrap(),
++            Ok(())
++        );
++        assert_eq!(listed(&r, 1), 1, "pool heap sub-buffer deduplicates");
++        assert_eq!(
++            r.dec
++                .decode(&r.device, destroy(of_1(130)).as_bytes())
++                .unwrap(),
++            Ok(())
++        );
++        assert_eq!(listed(&r, 1), 1);
++        assert_eq!(
++            r.dec
++                .decode(&r.device, destroy(of_1(131)).as_bytes())
++                .unwrap(),
++            Ok(())
++        );
++        assert_eq!(listed(&r, 1), 0, "pool heap copy removed on destroy");
++    }
+ }
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 8aad94ac3794b47085768d4b15ca057cb24a1da6..317444dc43e7a1a85690919a184b1a11f20519a7 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -6053,9 +6053,10 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 match made.heap {
+                     Some(heap) => {
+                         let live = self.made_as(unkept::Kind::Region, pin, heap.gpu_address());
+-                        let listed = heap.non_coherent_import().map(|imp| {
+-                            let context = self.context_made(context_of(m.obj_id));
+-                            escape::Listed::new(&context.escapes, imp)
++                        let listed = escape::heap_escaped_copy::<P>(&heap).map(|copy| {
++                            let context_id = context_of(m.obj_id);
++                            let context = self.context_made(context_id);
++                            escape::list_heap_copy(&context.escapes, copy, m.obj_id, context_id)
+                         });
+                         let mut entry = Entry::of(ObjHandle::Heap(heap))
+                             .over(Some((m.region_offset, length)))
+@@ -6126,9 +6127,10 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         .map(|heap| {
+                             let pin = desc.pinned_gpu_address;
+                             let live = self.made_as(unkept::Kind::Pool, pin, heap.gpu_address());
+-                            let listed = heap.non_coherent_import().map(|imp| {
+-                                let context = self.context_made(context_of(m.obj_id));
+-                                escape::Listed::new(&context.escapes, imp)
++                            let listed = escape::heap_escaped_copy::<P>(&heap).map(|copy| {
++                                let context_id = context_of(m.obj_id);
++                                let context = self.context_made(context_id);
++                                escape::list_heap_copy(&context.escapes, copy, m.obj_id, context_id)
+                             });
+                             let mut entry = Entry::of(ObjHandle::Heap(heap))
+                                 .over(Some((span, length)))
+@@ -6222,6 +6224,10 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 // offset: the guest's RAM where the heap lies over a pages block's, else the
+                 // heap's block of the region. A heap of the GPU's own memory has neither.
+                 let (span, ram) = (self.span_of(m.heap_obj_id), self.ram_of(m.heap_obj_id));
++                // Keep the heap's escaped copy/import listed while any sub-buffer in it lives
++                // (deduplicated by refcount in `EscapedCopies`), even if the heap is destroyed
++                // before its sub-buffer.
++                let listed = self.entry(m.heap_obj_id).and_then(|e| e.listed.clone());
+                 log::trace!(
+                     target: "reims_vgpu::graphics::surface_pages",
+                     "BUFFER_AT_OFFSET in the heap {:#x} over {}: object {:#x}, {:#x} bytes at \
+@@ -6253,9 +6259,10 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     }
+                     (None, None) => None,
+                 };
+-                let entry = Entry::of(ObjHandle::Buffer(buffer))
++                let mut entry = Entry::of(ObjHandle::Buffer(buffer))
+                     .over(span)
+                     .with_bytes(bytes);
++                entry.listed = listed;
+                 self.store(m.obj_id, entry);
+                 Ok(Ok(()))
+             }

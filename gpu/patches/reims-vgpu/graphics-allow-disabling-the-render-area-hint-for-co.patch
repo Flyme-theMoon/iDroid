@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 21:35:33 +0800
+Subject: [PATCH] graphics: allow disabling the render area hint for comparison
+
+Set REIMS_VGPU_RENDER_AREA_HINT=0 to omit only the optional render area at decode. Preserve the independent input attachment preference and all draw scissors. Exercise the same scissored stream in both modes.
+
+Upstream-Status: Pending
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 30 ++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index e173438a12aaa105fb027098bdc2b75de933e14f..abb3ea06e3105ba86cada16276bab5235d362ec8 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4902,7 +4902,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         .flatten()
+                         .is_some_and(|p| p.uses_own_inputs())
+                 });
+-                if let Some(hint) = hints.render_area {
++                if let Some(hint) = hints.forwarded_area() {
+                     pass.set_render_area_hint(hint);
+                 }
+                 if hints.prefer_own_inputs {
+@@ -5324,6 +5324,26 @@ struct RenderPassHints {
+     prefer_own_inputs: bool,
+ }
+ 
++impl RenderPassHints {
++    /// Suppress only the optional area passed to the runtime. The draw scissors and the
++    /// independent decision to use input attachments still come from the same op stream.
++    fn forwarded_area(&self) -> Option<[u32; 4]> {
++        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let area = self.render_area?;
++        let enabled = ENABLED.get_or_init(|| {
++            let enabled = std::env::var("REIMS_VGPU_RENDER_AREA_HINT").as_deref() != Ok("0");
++            if !enabled {
++                log::info!(
++                    target: "reims_vgpu::graphics",
++                    "REIMS_VGPU_RENDER_AREA_HINT=0: suppressed first render area hint {area:?}"
++                );
++            }
++            enabled
++        });
++        enabled.then_some(area)
++    }
++}
++
+ /// Pre-scans the render ops of one pass (`ops`, immediately after `ENCODER_BEGIN_RENDER`) up to
+ /// `ENCODER_END` in a single linear pass, returning:
+ /// - `render_area`: `[x, y, width, height]` covering the union of every draw's explicit scissor
+@@ -18166,6 +18186,14 @@ mod tests {
+                 prefer_own_inputs: true,
+             }
+         );
++        let hints = render_pass_hints(&mixed_scissored, |id| id == 2);
++        let expected = match std::env::var("REIMS_VGPU_RENDER_AREA_HINT").as_deref() {
++            Ok("0") => None,
++            _ => Some([10, 20, 60, 70]),
++        };
++        assert_eq!(hints.forwarded_area(), expected);
++        assert!(hints.prefer_own_inputs);
++        assert_eq!(RenderPassHints::default().forwarded_area(), None);
+         let mixed_unbounded = [set_pipe(1), draw(), set_pipe(2), draw(), end.clone()].concat();
+         assert_eq!(
+             render_pass_hints(&mixed_unbounded, |id| id == 2),
