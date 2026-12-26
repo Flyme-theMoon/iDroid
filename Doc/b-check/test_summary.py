@@ -40,6 +40,15 @@ class SummaryTests(unittest.TestCase):
             self.warnings = err.getvalue()
             return out.getvalue() if text else json.loads(out.getvalue())
 
+    def test_log_lines_yields_before_reading_the_rest(self):
+        source = io.StringIO("first\n\nsecond\u2028third\r\nlast")
+        with patch.object(Path, "open", return_value=source):
+            lines = summary.log_lines(Path("host.log"))
+            self.assertEqual(next(lines), "first")
+            self.assertEqual(source.tell(), len("first\n"))
+            self.assertEqual(list(lines), ["", "second", "third", "last"])
+        self.assertTrue(source.closed)
+
     def test_torn_records_are_skipped_in_both_reports(self):
         damaged = "".join(metrics(2, n, 99) for n in (0, 1, 24, 26, 31, 43))
         trace = metrics(1, 44, 12) + damaged + metrics(3, 46, 15) + "4 7 rtmetrics corrupt"
@@ -143,6 +152,23 @@ class SummaryTests(unittest.TestCase):
                                        "rt-copied-whole-drops-scans 1, rt-copied-whole-drops-bytes 1024"))
         self.assertEqual(report["copied"]["unclassified_bytes"], 0)
         self.assertEqual(report["copied"]["classified_bytes"], 5120)
+
+    def test_first_loss_splits_the_log_once_even_with_repeated_losses(self):
+        first = "1970-01-01T00:00:02Z GPU was lost at submit"
+        host = snapshot(1, "rt-presents 10") + "\n" + first + "\r\n"
+        host += snapshot(3, "rt-presents 12, command-buffers-failed-internal 1")
+        host += "1970-01-01T00:00:04Z GPU was lost at wait\n"
+        host += snapshot(5, "rt-presents 13, command-buffers-failed-internal 3").rstrip()
+        result = self.report(host)
+        failures = result["failures"]
+        self.assertEqual(failures["device_lost_events"], 2)
+        self.assertEqual(failures["first_loss_line"], 3)
+        self.assertEqual(failures["first_loss_ts"], "1970-01-01T00:00:02Z")
+        self.assertEqual(failures["first_excerpt"], first)
+        self.assertEqual(result["snapshot_lines"], [1, 1])
+        self.assertEqual(result["post_loss"]["snapshot_lines"], [4, 6])
+        self.assertEqual(failures["full_run_counters"]["command_buffers_failed"], 3)
+        self.assertEqual(result["post_loss"]["failures"]["command_buffers_failed"], 2)
 
     def test_post_loss_failures_are_not_steady_state(self):
         host = "1970-01-01T00:00:01Z GPU was lost at submit\n"

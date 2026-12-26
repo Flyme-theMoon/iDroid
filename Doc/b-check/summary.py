@@ -19,6 +19,7 @@ import bisect
 import json
 import re
 import sys
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -108,6 +109,13 @@ HINT_RE = re.compile(
 TIMEOUT_RE = re.compile(r"(\d+) presents timed out waiting for the window's draw")
 ZERO_FRAME_RE = re.compile(r"0 frames drawn in ([\d.]+) s")
 REFRESH_RE = re.compile(r"live refresh ([.0-9]+) Hz")
+
+
+def log_lines(path: Path) -> Iterator[str]:
+    """Stream large captures while preserving splitlines() boundaries and line numbers."""
+    with path.open(errors="replace") as source:
+        for line in source:
+            yield from line.splitlines()
 
 
 def parse_ts(line: str) -> datetime | None:
@@ -345,11 +353,10 @@ def summarize_trace(
     formats_seen: set[str] = set()
     invalid_metrics = 0
 
-    for line in trace_path.read_text(errors="replace").splitlines():
-        stripped = line.strip()
-        if not stripped:
+    for line in log_lines(trace_path):
+        if "rtmetrics" not in line and "rtcounts" not in line:
             continue
-        parts = stripped.split()
+        parts = line.split()
 
         kind = None
         ts_ns = None
@@ -517,14 +524,10 @@ def main() -> None:
     ap.add_argument("--json", action="store_true", help="Print JSON summary")
     args = ap.parse_args()
 
-    lines = args.log.read_text(errors="replace").splitlines()
-    loss_lines = [
-        (n, parse_ts(line), line)
-        for n, line in enumerate(lines, 1)
-        if "was lost at" in line
-    ]
-    first_loss_line = loss_lines[0][0] if loss_lines else None
-    first_loss_ts = loss_lines[0][1] if loss_lines else None
+    loss_count = 0
+    first_loss_line = None
+    first_loss_ts = None
+    first_loss_excerpt = None
 
     pre_snapshots: list[tuple[int, datetime | None, dict[str, int]]] = []
     post_snapshots: list[tuple[int, datetime | None, dict[str, int]]] = []
@@ -545,8 +548,14 @@ def main() -> None:
     previous: dict[str, int] = {}
     totals: dict[str, int] = {}
 
-    for n, line in enumerate(lines, 1):
-        in_pre = first_loss_line is None or n < first_loss_line
+    for n, line in enumerate(log_lines(args.log), 1):
+        if "was lost at" in line:
+            loss_count += 1
+            if first_loss_line is None:
+                first_loss_line = n
+                first_loss_ts = parse_ts(line)
+                first_loss_excerpt = line[:180]
+        in_pre = first_loss_line is None
         if "degradation counts:" in line:
             try:
                 counts = parse_counts_line(line)
@@ -744,10 +753,10 @@ def main() -> None:
     pre_loss_fail_counters = extract_failure_counts(active_c)
 
     failures_summary = {
-        "device_lost_events": len(loss_lines),
+        "device_lost_events": loss_count,
         "first_loss_line": first_loss_line,
         "first_loss_ts": first_loss_ts.isoformat().replace("+00:00", "Z") if first_loss_ts else None,
-        "first_excerpt": loss_lines[0][2][:180] if loss_lines else None,
+        "first_excerpt": first_loss_excerpt,
         "latest_snapshot_line": latest_snap[0] if latest_snap else None,
         "latest_snapshot_phase": latest_snap_phase,
         "full_run_counters": full_run_fail_counters,
@@ -890,7 +899,7 @@ def main() -> None:
         print(f"WARNING: {warning}")
     print("=== Full-Run Observable Failures & Device Loss ===")
     if first_loss_line is not None:
-        print(f"First loss (line {first_loss_line}): {loss_lines[0][2][:180]}")
+        print(f"First loss (line {first_loss_line}): {first_loss_excerpt}")
     if full_run_fail_counters is not None:
         kinds_str = ", ".join(
             f"{k}={v}" for k, v in full_run_fail_counters["command_buffers_failed_by_kind"].items()
@@ -898,7 +907,7 @@ def main() -> None:
         cb_detail = f" ({kinds_str})" if kinds_str else ""
         print(
             f"Full-run failure summary (latest snapshot line {latest_snap[0]}, {latest_snap_phase}): "
-            f"device_lost_events={len(loss_lines)}, "
+            f"device_lost_events={loss_count}, "
             f"cb_failed={full_run_fail_counters['command_buffers_failed']}{cb_detail}, "
             f"rt_device_lost={full_run_fail_counters['rt_device_lost']} "
             f"(in_flight={full_run_fail_counters['rt_device_lost_in_flight']}), "
@@ -909,7 +918,7 @@ def main() -> None:
         )
     else:
         print(
-            f"Full-run failure summary: device_lost_events={len(loss_lines)}, "
+            f"Full-run failure summary: device_lost_events={loss_count}, "
             f"counter_snapshots=0 (counter-based failure totals: N/A)"
         )
     if failures_summary["presents_timed_out_total"] or surface_copy_not_written:
