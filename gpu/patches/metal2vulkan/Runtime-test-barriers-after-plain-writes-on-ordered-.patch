@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 01:30:55 +0800
+Subject: [PATCH] Runtime: test barriers after plain writes on ordered Mali
+
+PadLab 02b still sees black edges with full render areas. Retain the
+pipeline flags and isolate the dependency between a plain draw and
+a later input read of the same colour. Reuse the tracked colour mask
+and by-region barrier. Only M2V_PLAIN_WRITE_BARRIERS=1 opts in.
+Extra barriers can drain tile work. Leave them off by default.
+
+Upstream-Status: Inappropriate [PadLab opt-in experiment]
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 24 ++++++++++++++++++-
+ .../src/render_encoder.rs                     | 11 +++++----
+ crates/metal2vulkan-runtime/src/tests/draw.rs |  1 +
+ .../src/tests/in_place_reads.rs               |  1 +
+ .../src/tests/one_path.rs                     |  4 ++++
+ 5 files changed, 35 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 3f24249a4cee001ed2653119235bc3ed9a9185c7..e8e7828ec358bf1647faca69a219becdaa5f0af7 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -346,6 +346,8 @@ pub(crate) struct Core {
+     /// flag costs Mali's fine meshes nothing measurable (iOS's Mercury wallpaper), where
+     /// Qualcomm's driver serializes them (#1613), so it stays off there.
+     pub(crate) raster_order_all: bool,
++    /// PadLab: keep all pipeline flags but also order reads after plain colour writes.
++    pub(crate) plain_write_barriers: bool,
+     /// The driver-bug row `floor::DriverBug::InputAttachmentReads` applies. Keep single-sample
+     /// input attachments in use through an empty final subpass.
+     pub(crate) separate_input_stores: bool,
+@@ -962,6 +964,19 @@ pub(crate) fn replay_gap(bugs: &[DriverBug]) -> ReplayGap {
+     }
+ }
+ 
++/// Only the ordered Mali path flags even pipelines that do not read inputs.
++fn plain_write_barriers(order_all: bool, setting: Option<&str>) -> bool {
++    order_all && setting == Some("1")
++}
++
++#[test]
++fn plain_write_barriers_require_both_order_all_and_an_explicit_request() {
++    for setting in [None, Some(""), Some("0"), Some("true"), Some("1")] {
++        assert!(!plain_write_barriers(false, setting));
++        assert_eq!(plain_write_barriers(true, setting), setting == Some("1"));
++    }
++}
++
+ impl Device {
+     /// `MTLCreateSystemDefaultDevice`, for the physical device the consumer chose.
+     ///
+@@ -1521,6 +1536,12 @@ impl Device {
+                 capabilities.driver_bugs
+             );
+         }
++        let raster_order_all = capabilities.raster_order && arm_proprietary;
++        let setting = std::env::var("M2V_PLAIN_WRITE_BARRIERS").ok();
++        let plain_write_barriers = plain_write_barriers(raster_order_all, setting.as_deref());
++        if plain_write_barriers {
++            eprintln!("metal2vulkan: M2V_PLAIN_WRITE_BARRIERS=1");
++        }
+         let secondary_override = match std::env::var("M2V_SECONDARY_RENDER_PASS").as_deref() {
+             Ok("0") => Some(false),
+             Ok("1") => Some(true),
+@@ -1568,7 +1589,8 @@ impl Device {
+             secondary_in_dynamic_rendering,
+             unified_layouts: capabilities.unified_layouts,
+             raster_order: capabilities.raster_order,
+-            raster_order_all: capabilities.raster_order && arm_proprietary,
++            raster_order_all,
++            plain_write_barriers,
+             separate_input_stores,
+             drawless_resolve,
+             raster_order_writes: (capabilities.driver_bugs).contains(&DriverBug::RasterOrderWrites),
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 3c01456ee753662fca37abef2f7abd4bf7687602..191666220584d2ccb0dc777d4fe3d688320f951c 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1604,7 +1604,8 @@ pub struct RenderCommandEncoder {
+     /// barrier even after a load. A restart also loads the colours.
+     in_place_first_pending: bool,
+     /// The pass is of the own inputs form on a driver whose ordered reads miss what a pipeline
+-    /// without the rasterization-order blend flag wrote (`Core::misses_unflagged`):
++    /// without the rasterization-order blend flag wrote (`Core::misses_unflagged`),
++    /// or the same check is requested for plain draws with the flag (`Core::plain_write_barriers`):
+     /// [`unflagged`](Self::unflagged) is kept, 0 in every other pass.
+     misses_unflagged: bool,
+     /// Bit `c` for each Metal colour `c` a draw wrote through such a pipeline in this rendering,
+@@ -1711,8 +1712,8 @@ impl CommandBuffer {
+             Source::Continued(from) => (crate::pass::DiscardMask::EMPTY, from.results.continued()),
+         };
+         let [width, height] = pass.area;
+-        let misses_unflagged = !core.raster_order_all
+-            && core.misses_unflagged()
++        let misses_unflagged = (core.plain_write_barriers
++            || (!core.raster_order_all && core.misses_unflagged()))
+             && (pass.objects.as_ref()).is_some_and(|objects| objects.inputs());
+         let raster = Raster {
+             positions: pass.positions.is_some(),
+@@ -6551,8 +6552,8 @@ impl RenderCommandEncoder {
+                 self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
+             }
+         }
+-        // Only a pipeline that reads input attachments takes the flag, and an execution's commands
+-        // may each set a pipeline of their own.
++        // Track ordinary writes also when testing the flagged Mali pipelines. An execution's
++        // commands may each set a pipeline of their own.
+         if self.misses_unflagged && (!inputs || commands) {
+             self.unflagged |= written;
+         }
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index d1c5ba7e47bdac547951a03c9e13dac229ff1ce4..9299083add93a703198f463776738b87984bf2ec 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -4540,6 +4540,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 // The reading pipeline orders its read after earlier draws: no barrier does.
+                 let orders = device.core().raster_order
+                     && !device.core().separate_input_stores
++                    && !device.core().plain_write_barriers
+                     && !device.core().raster_order_writes;
+                 let ordered = u64::from(in_place && orders);
+                 // The upload that moves the new target to its home layout, in a submission apart.
+diff --git a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+index 17d4a4c58c7f231ee51bd1e55eb6281d272221fe..5bafcbb1981868d9b6962ce5a7ca9f4ab9fcd941 100644
+--- a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
++++ b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+@@ -33,6 +33,7 @@ mod on_device {
+             .load(std::sync::atomic::Ordering::Relaxed);
+         core.raster_order
+             && !core.separate_input_stores
++            && !core.plain_write_barriers
+             && (core.raster_order_all || (!core.raster_order_writes && !row))
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 7dbcd27d8edbac5dbfbab2e5762883acc6d4b98d..55169352cfd12e469d62b2ed84fa0036aaf535dc 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -112,6 +112,10 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/device.rs",
+         "let secondary_override = match std::env::var(\"M2V_SECONDARY_RENDER_PASS\").as_deref() {",
+     ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "let setting = std::env::var(\"M2V_PLAIN_WRITE_BARRIERS\").ok();",
++    ),
+     (
+         "metal2vulkan-runtime/src/device.rs",
+         "let driver_version = properties.properties.driver_version;",
