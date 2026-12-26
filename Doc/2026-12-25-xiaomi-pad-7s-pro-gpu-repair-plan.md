@@ -2,7 +2,7 @@
 
 目标是在 Xiaomi Pad 7S Pro 上稳定运行 macOS，再降低每帧内存复制和缓存维护成本。以系统 Vulkan 驱动为主线，保留 PanVK 作为独立兼容性课题。
 
-**第 00 项已完成双版本共存、迁移、覆盖更新和桌面登录验证。01～12 项（含新增 02b，共 13 项）中已完成修复实现 2/13（01、02，补丁已导出待验证），已验收 0/13。** 第 00 项是独立的环境准备工作，不计入主线 13 项。下文的修复开关、分支和验收阈值均为建议。
+**第 00 项已完成双版本共存、迁移、覆盖更新和桌面登录验证。01～12 项（含新增 02b，共 13 项）中已完成修复实现 3/13（01、02、06），已验收 0/13。** 第 00 项是独立的环境准备工作，不计入主线 13 项。下文的修复开关、分支和验收阈值均为建议。
 
 - **设备与系统**　XRing O1 / Immortalis-G925，Android 17，HyperOS `OS4.0.6.0.XOTCNXM`，Mali `v1.r49p1`（`0x0c401000`）。
 - **代码基线**　`dev/xiaomi-pad-7s-pro` 的 `51020ec7`，与采样 APK `0.12.0-194-g873056e7` 的 GPU 代码一致。打补丁后的 reims-vgpu 为 `f732936`，metal2vulkan 为 `05f587d`。升级后重新记录版本和能力位。
@@ -21,7 +21,7 @@
 | 03 | P0 | A+～S | A1 | Shader 非法地址与资源生命周期 | [ ] | [ ] | 定位故障访问，压力测试无设备丢失 |
 | 04 | P1 | C | B1 | PanVK 创建期崩溃回退 | [ ] | [ ] | 避免重复崩溃，可恢复重试 |
 | 05 | P1 | D | B2 | 桌面分辨率和刷新率 | [ ] | [ ] | 找到画质与帧时间均可接受的配置 |
-| 06 | P1 | B | B2 | 细分内存和帧时间指标 | [ ] | [ ] | 能区分维护阶段和内存来源 |
+| 06 | P1 | B | B2 | 细分内存和帧时间指标 | [x] | [ ] | 能区分维护阶段和内存来源 |
 | 07 | P1 | A | B2 | Surface 填充、下载与副本扫描 | [ ] | [ ] | 每帧复制或比较量下降，图像正确 |
 | 08 | P2 | A+ | B2 | Shared Heap 缓存维护 | [ ] | [ ] | 减少多余维护，读写仍一致 |
 | 09 | P2 | B | B2 | IOSurface 文件映射登记 | [ ] | [ ] | 视图映射正确，明确净收益 |
@@ -150,6 +150,10 @@ adb install --no-incremental -r build/padlab/padlab.apk
 
 ### 03 · Shader 非法地址与资源生命周期
 
+**2026-12-26 保护逻辑已实现，长稳待验证。** [着色器及运行时补丁](../gpu/patches/metal2vulkan/Compiler-guard-set-2-and-nullDescriptor-image-access.patch) 在缺少 `nullDescriptor` 的设备上，按实际占用位检查颜色和 Alpha 的 Fetch Tail。Set 1 的尾部上限为 4,096 项，Set 2 为 256 项。分配和释放描述符时同步更新占用位，未分配、已释放和越界的槽位返回零。沿用 64 KiB 位图，编译器和运行时缓存版本分别升至 2533 和 2716。离线测试只验证保护路径，尚未确认它与设备丢失的因果关系。
+
+**设备观察。** [R1～R3 对照记录](2026-12-25-xiaomi-pad-7s-pro-gpu-ab-tests.md) 中 R1 和 R3 未复现启动冻结，R2 在约 244.7 秒后因读取 `0x80000000` 发生设备丢失。保留描述符保护及管线名诊断，继续排查第 03 项。
+
 - [ ] **验收通过**　有故障访问的定位证据或可重复的最小用例，修复后通过地址边界、资源复用和原桌面负载回归。仅在低分辨率下未复现时继续保留待验证状态。
 
 **依据**　原样本运行约 44 秒后报告读取 `0x80018effd000` 时发生 `TRANSLATION_FAULT`，随后 `VK_ERROR_DEVICE_LOST`。已追踪范围没有命中该地址。地址与 `SLOT_ADDRESS_BIAS` 的算术关系无法单独证明编译器错误，在途销毁计数也无法单独证明释放后使用。
@@ -188,6 +192,13 @@ adb install --no-incremental -r build/padlab/padlab.apk
 
 ### 06 · 内存来源和帧时间统计
 
+- [x] **修复状态（2026-12-26）**　已实现并导出补丁 [Runtime-attribute-Shared-coherence-bytes-by-block-so.patch](../gpu/patches/metal2vulkan/Runtime-attribute-Shared-coherence-bytes-by-block-so.patch) 与 [rt_platform-export-Shared-coherence-stage-splits-sou.patch](../gpu/patches/reims-vgpu/rt_platform-export-Shared-coherence-stage-splits-sou.patch)，并增强日志分析脚本 [Doc/b-check/summary.py](b-check/summary.py)。
+  - `metal2vulkan-runtime` 与 `reims-vgpu-vulkan`：从 `counters.rs` 向 `rtmetrics`（扩展至 44 项）与 `degradation counts` 导出 `reach` / `retire` / `event` / `staging` 四阶段 flush 字节；按块来源（`Copied`、`Heap`、`SurfaceStaging`、`RuntimeStaging`、`Other`）在合并后的实际范围上归因 flush / invalidate 字节并显式记录 `overlap` 核对项；诊断开启时 `Writes::add` 提前合并与尾部去重按来源分离（`merge_by_source`），避免同分配内相邻不同来源范围提前合并丢失归因，同时最终提交给 Vulkan 的范围仍沿用原跨来源合并规则；关闭拆解时跳过 `declared_heaps` / `direct_blocks` 记录、`carry` 克隆、`signal_seen` 列表收集与 `flush_reach` 克隆，开启时将上述记录期与收集期的诊断耗时计入 `rt-shared-breakdown-ns`；为纯声明 Shared Heap 额外计算移除后的假设合并范围差（`rt-shared-pure-declared-heap-{flush,invalidate}-delta-bytes`，不改变实际维护）；记录 Surface 缓存命中率（`rt-surface-cache-{uses,hits}`）；默认关闭细粒度采集，设置 `REIMS_VGPU_COHERENCE_BREAKDOWN=1` 开启。
+  - [summary.py](b-check/summary.py)：按「丢前稳态性能 / 整次运行可观测失败 / 丢后恢复阶段」三组输出，缺少丢前快照时明确显示 `N/A`（JSON 为 `null`）且不再丢弃丢后快照中的失败计数；利用 `rtcounts` 墙钟时间戳将 trace 限定到丢前快照区间。显示与 hint 日志没有时间戳，只按行筛选（`snapshot_line_filtered`），单列观察时长。每帧统计只使用同期 `rt-presents`，累计峰值单列为 `lifetime_max`；兼容真实带线程编号格式（`<ns> <thread> <kind> <values...>`）与旧合成格式，跳过不完整的记录并告警。支持 25 字段、44 字段及向后追加字段的记录，增量只取首尾共有字段，缺少两个不同时间点时显示 `N/A`；按全部 9 个 `rt-commit-to-scheduled-*` 桶计算提交等待均值分母；明确区分 Host→App 发送间隔（`avg_app_send_interval_ms`）、`rt-presents` 间隔与物理屏幕实际呈现间隔（`actual_present_interval_ms = null`）。
+  - 日志中格式损坏的累计快照整行跳过并告警，保留之前有效的失败计数。Host 与 trace 的累计计数回退时按重置处理，分段累加观察到的增量并告警。重置前最后一次采样之后的事件无法补回。扫描归因核对同时计入可写页比较量和只读页复制量。
+  - 离线回归用例见 [test_summary.py](b-check/test_summary.py)，运行 `python3 -B Doc/b-check/test_summary.py` 可检查截断记录、混合版本、采样边界、提交等待和丢失后失败计数。
+  - **R2 实机采集结果（2026-12-26）**：丢前 180.003 秒快照区间内，Flush（149,771.74 MiB）与 Invalidate（43,786.56 MiB）按阶段及按来源核对差值均为 `0 B`，其中 `surface_staging` 占 Flush 的 **89.96%**（134,731.50 MiB）与 Invalidate 的 **96.26%**（42,149.62 MiB），`copied` 分别占 10.04% / 3.74%，`heap` 与 `pure_declared_heap` 假想差值均为 `0.00 MiB`；06 拆解自身耗时 `139.18 ms`（占 coherence 耗时 3.18%）。详见 [R2 对照记录](2026-12-25-xiaomi-pad-7s-pro-gpu-ab-tests.md#r2)。
+  - 此前的本地验证包括 `metal2vulkan`（`api_signatures` 3/3、`coherence::breakdown_tests` 4/4 含 `Writes` 跨 64/128 阈值提前合并保来源回归、`--features coherence-trace` 5/5、Lavapipe `RUSTFLAGS='--cfg m2v_cpu_icd' METAL2VULKAN_TEST_UNVALIDATED=1` 下 `coherence_breakdown_attributes_sources_and_stops_when_disabled` 1/1）、`reims-vgpu-vulkan`（`rt_platform::device::tests::coherence` 2/2、`on_vulkan_a_traced_commit_writes_its_cbdone_and_rt_metrics` 1/1）、`summary.py` 已在 [mac-gpu-host.log](b-check/mac-gpu-host.log)（验证 0 丢前快照 `N/A`/`null`、1,028 次命令缓冲失败完整保留）、[pad-gpu-host.log](b-check/pad-gpu-host.log)（按行筛选 152 个显示窗口，共 199.18 秒。快照间隔 180.002 秒，`rt-presents` 增量 6,013，9 桶提交等待共 31,053 次）及真实带线程编号 25/44 字段 + `rtcounts` 墙钟对齐 / 空 trace 告警样本上通过；补丁 `patch-id` 与提交一致，Android `aarch64` release 交叉编译（`scripts/build-gpu.sh lib host`）通过；待实机验证。
 - [ ] **验收通过**　同一采样区间的分类计数可与总数核对，能解释范围重叠和未归类部分，明确诊断自身的开销。
 
 **依据与方案**　旧样本累计 flush 17.67 GB、invalidate 5.71 GB、比较 3.92 GB、填充 5.41 GB。统计跨过设备丢失时刻，部分范围重叠。不能直接相加或除以运行时长估算稳态带宽。
@@ -200,15 +211,11 @@ adb install --no-incremental -r build/padlab/padlab.apk
 
 ### 07 · Surface 重复填充、下载与 Copied 扫描
 
+**当前范围。** [Copied 扫描归因](../gpu/patches/reims-vgpu/rt_platform-attribute-Copied-scans-by-cause.patch) 记录局部和整段扫描量，并覆盖 Managed Buffer 的立即同步。保留原有保守同步范围和完整填充逻辑。
+
+**实验结论。** R1～R3 未观察到整段扫描，07A 的缩窄分支未单独验证。R3 启用 07B 后累计 9,502 次填充未命中复用或局部上传。两项实验均留在本地。后续优先检查 `surface_staging` 缓存维护范围，暂缓第 08 项，除非其他负载显示纯声明 Heap 存在明显开销。
+
 - [ ] **验收通过**　同场景下每帧比较、填充或下载量下降，帧时间无明显回退。跨进程写入、间接读写、并发回写和窗口切换均无陈旧画面。
-
-**依据与方案**　旧样本有 538 次填充，副本实际写入和回写合计约为比较范围的 0.89%。低变化比例提供了优化线索，安全跳过扫描仍需可靠的脏区依据。
-
-1. 在 `rt_platform/copied.rs` 统计退回整段扫描的原因。复用已有分块比较和 CPU 写入通知，优先缩小读写边界明确的范围。
-2. 在 `graphics/decode/surface_cache.rs` 复用未变化的 Surface 与暂存资源。只在脏区可信时局部上传，保留 GPU 写入后的失效与回写。
-3. 对跨进程写、地址逃逸或变化范围未知的资源保留保守路径。分别测量扫描与缓存改动，复跑第 01 项。
-
-**回退**　分开关闭局部扫描和 Surface 复用优化，恢复完整比较与填充。
 
 ## P2 · 内存与驱动兼容性
 
