@@ -1,0 +1,690 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:53:34 +0800
+Subject: [PATCH] Runtime: preserve set 2 across set 0/1 binds, lock
+ write_storage occupancy, and guard update_offsets
+
+Fix three runtime descriptor and address hazards:
+
+1. Vulkan 14.2.2 descriptor-set compatibility and bind ordering:
+   - Bind sets 0 and 1 with Core::arrays_bind_layout() (planes_layout when present, else layout), compatible with layout, planes_layout, and inputs_layout for sets 0..=2.
+   - Split Building::bind_planes into fallible prepare_planes and infallible record_bind_planes so graphics draws (RenderCommandEncoder::draw_part) and YCbCr load draws (open + record_ycbcr_rendering) always record descriptor sets in strictly ascending order (set 1 -> set 2 -> set 3), avoiding disturbing set 2 on the first draw of a command buffer.
+   - Defer Building::bind_graphics in RenderCommandEncoder::draw_part until after all fallible `?` steps (prepare_planes, call_push, write_ring, write_ring_placed, visibility query resume/split/hand_over), so an early error never poisons building.drawn and skips set-1/pipeline binds on later draws.
+   - Record compute descriptor sets in strictly ascending order (set 0 -> set 1 -> set 2) in Building::record_dispatch, and invalidate compute set 1 / set 2 tracking when set 0 is bound for the first time in a command buffer.
+2. Arrays::write_storage: acquire self.occupancy before updating occupancy bits and calling self.update(), matching Arrays::write so concurrent occupancy_update() cannot observe out-of-sync descriptors and bits.
+3. RenderCommandEncoder::update_offsets: pass self.facts.nil.0 instead of hardcoded 0 and bail out to the full slow path if an OffsetUse::Address slot is Bound::Empty.
+
+Bump RUNTIME_VERSION 2714 -> 2715.
+
+Upstream-Status: Pending
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/arrays.rs     |  23 ++--
+ crates/metal2vulkan-runtime/src/bound.rs      |  10 +-
+ crates/metal2vulkan-runtime/src/command.rs    | 101 ++++++++++----
+ crates/metal2vulkan-runtime/src/device.rs     |   7 +
+ crates/metal2vulkan-runtime/src/encoder.rs    |  11 +-
+ .../src/render_encoder.rs                     | 124 ++++++++++++++----
+ .../metal2vulkan-runtime/src/tests/arrays.rs  |  78 +++++++++++
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ 8 files changed, 290 insertions(+), 66 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index 5ff4a059d76e1c14f352dcaca836341bfa2a51ba..8d3fc3f85cb1fabc2a44f3328aee03a9ba5b4f28 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -1767,6 +1767,10 @@ impl Arrays {
+         if views.is_empty() {
+             return;
+         }
++        // Publish occupancy bits and storage descriptors together, matching `Arrays::write`:
++        // a concurrent submit taking dirty occupancy words must not observe live bits before
++        // their descriptors exist (or stale live bits after vacating).
++        let mut occupancy = self.occupancy.as_ref().map(|bits| lock(bits));
+         let null_storage = self.null_storage();
+         let infos: Vec<vk::DescriptorImageInfo> = (views.iter())
+             .map(|&view| {
+@@ -1780,6 +1784,15 @@ impl Arrays {
+                     .image_layout(vk::ImageLayout::GENERAL)
+             })
+             .collect();
++        if let Some(bits) = &mut occupancy {
++            for (i, &view) in views.iter().enumerate() {
++                bits.set(
++                    OCCUPANCY_STORAGE_WORD_BASE,
++                    first + i as u32,
++                    view != vk::ImageView::null(),
++                );
++            }
++        }
+         let write = write(
+             self.set,
+             STORAGE_BINDING,
+@@ -1791,16 +1804,6 @@ impl Arrays {
+         // update-unused-while-pending, so elements of other owners may be written meanwhile, and
+         // a null image view is a null descriptor under `nullDescriptor`.
+         unsafe { self.update(device, &[write]) };
+-        if let Some(bits) = &self.occupancy {
+-            let mut bits = lock(bits);
+-            for (i, &view) in views.iter().enumerate() {
+-                bits.set(
+-                    OCCUPANCY_STORAGE_WORD_BASE,
+-                    first + i as u32,
+-                    view != vk::ImageView::null(),
+-                );
+-            }
+-        }
+     }
+ 
+     /// Writes elements at `index` of the sampler arrays, each `(array, sampler)`, an array listed
+diff --git a/crates/metal2vulkan-runtime/src/bound.rs b/crates/metal2vulkan-runtime/src/bound.rs
+index e0cdbc24061791cabd343b17affe70bf047e9bf0..2e19f2775dac3b99c0b900cde807c6cece4f78df 100644
+--- a/crates/metal2vulkan-runtime/src/bound.rs
++++ b/crates/metal2vulkan-runtime/src/bound.rs
+@@ -441,6 +441,11 @@ impl Held {
+         self.bound = false;
+     }
+ 
++    /// Whether the current Vulkan command buffer already holds set 0 bound.
++    pub(crate) fn is_bound(&self) -> bool {
++        self.bound
++    }
++
+     /// Binds a set whose first bindings hold `descriptors` into `command` at set 0 of the
+     /// device's layout: the held set where its descriptors begin with them (bound again where
+     /// `command` does not hold it), else the next of `sets`, written in one call, which ends
+@@ -478,12 +483,13 @@ impl Held {
+                 (set, true)
+             }
+         };
+-        // SAFETY: by the caller; the set is of set 0's layout, the device layout's.
++        // SAFETY: by the caller; the set is of set 0's layout, compatible with every pipeline
++        // layout of the device up to set 2 (`Core::arrays_bind_layout`).
+         unsafe {
+             core.device.cmd_bind_descriptor_sets(
+                 command,
+                 vk::PipelineBindPoint::COMPUTE,
+-                core.layout,
++                core.arrays_bind_layout(),
+                 0,
+                 &[set],
+                 &[],
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index cf54e2c7001a5ab11c9da20539208b4b46a8a30a..56f93b2942ace6932c9abcdfbcf52b39df66201a 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -380,9 +380,12 @@ pub(crate) struct Building {
+     /// What the current segment's commands wrote since the last barrier that ordered every
+     /// earlier command before every later one ([`order`](Self::order)).
+     unordered: Unordered,
+-    /// The compute pipeline bound in the current segment's command buffer; set 1 is bound at the
+-    /// compute bind point with the first ([`bind_compute`](Self::bind_compute)).
++    /// The compute pipeline bound in the current segment's command buffer.
+     bound: Option<vk::Pipeline>,
++    /// Whether the current segment's command buffer has set 1 bound at the compute bind point.
++    /// Separate from `bound` so binding set 0 for the first time in a command buffer can require
++    /// rebinding set 1 without rebinding the compute pipeline.
++    compute_arrays_bound: bool,
+     /// The set of set 0 written last, and whether the current segment's command buffer has it
+     /// bound at the compute bind point (`crate::bound`).
+     views: crate::bound::Held,
+@@ -951,6 +954,7 @@ impl CommandBuffer {
+                         owed_all: false,
+                         unordered: Unordered::default(),
+                         bound: None,
++                        compute_arrays_bound: false,
+                         views: crate::bound::Held::default(),
+                         again: Again::default(),
+                         drawn: None,
+@@ -2121,6 +2125,7 @@ impl Building {
+ 
+     fn forget_bindings(&mut self) {
+         self.bound = None;
++        self.compute_arrays_bound = false;
+         self.views.unbound();
+         self.drawn = None;
+         self.looped = None;
+@@ -2816,7 +2821,8 @@ impl Building {
+ 
+     /// Binds the compute pipeline `pipeline` into `command`, the current segment's command
+     /// buffer, where another or none is bound there; before the command buffer's first compute
+-    /// pipeline, set 1 at the compute bind point, where it stays bound across the pipelines after
++    /// pipeline (or after a first bind of set 0 disturbs higher sets), set 1 at the compute bind
++    /// point with [`Core::arrays_bind_layout`], where it stays bound across the pipelines after
+     /// it, every pipeline's layout sharing it. Every compute pipeline a command buffer binds, a
+     /// program's or the runtime's own, is bound here, so no dispatch runs without set 1.
+     ///
+@@ -2833,15 +2839,16 @@ impl Building {
+         // SAFETY: by the caller; the layout and set 1 are the device's, set 1 of that layout and
+         // update-after-bind.
+         unsafe {
+-            if self.bound.is_none() | self.arrays_written(core, 0) {
++            if !self.compute_arrays_bound | self.arrays_written(core, 0) {
+                 core.device.cmd_bind_descriptor_sets(
+                     command,
+                     vk::PipelineBindPoint::COMPUTE,
+-                    core.layout,
++                    core.arrays_bind_layout(),
+                     1,
+                     &[core.arrays.set()],
+                     &[],
+                 );
++                self.compute_arrays_bound = true;
+             }
+             if self.bound != Some(pipeline) {
+                 core.device
+@@ -2851,29 +2858,23 @@ impl Building {
+         self.bound = Some(pipeline);
+     }
+ 
+-    /// Binds set 2, the second-plane array, into `command`, the current segment's command buffer,
+-    /// at `point`, the compute or the graphics bind point, where the segment has not bound it
+-    /// there: before the segment's first pipeline at that point that reads it
+-    /// (`crate::pipeline::reads_second_planes`), where it stays bound across the pipelines after
+-    /// it. Set 2 is made here where no texture made it yet (`Arrays::plane_set_made`), and bound
+-    /// with the device's second layout (`Core::planes_layout`), whose sets 0 and 1 and push range
+-    /// are its one layout's: Vulkan's pipeline layout compatibility then keeps it bound across the
+-    /// binds of sets 0 and 1 and the pushes recorded with the one layout, and keeps those across
+-    /// it.
+-    ///
+-    /// Whether it bound set 2 now, which may leave a higher set bound before it unbound.
++    /// Prepares set 2, the second-plane array, for binding at `point`, the compute or graphics
++    /// bind point, where the segment does not currently hold it bound (or must rebind it on
++    /// [`Core::rebinds_arrays`]). Makes set 2 where no texture made it yet
++    /// (`Arrays::plane_set_made`), without recording into the command buffer or mutating `self`.
++    /// Call [`record_bind_planes`](Self::record_bind_planes) only after set 1 is already bound at
++    /// `point` so binding set 1 never disturbs set 2 (Vulkan 14.2.2).
+     ///
+     /// Err: [`Error::Vulkan`] where the device makes no pool or set for it.
+     ///
+     /// # Safety
+     ///
+-    /// `command` is the current segment's, recording; `point` is compute or graphics.
+-    pub(crate) unsafe fn bind_planes(
+-        &mut self,
++    /// `point` is compute or graphics.
++    pub(crate) unsafe fn prepare_planes(
++        &self,
+         core: &Core,
+-        command: vk::CommandBuffer,
+         point: vk::PipelineBindPoint,
+-    ) -> Result<bool, Error> {
++    ) -> Result<Option<(vk::PipelineLayout, vk::DescriptorSet, u64)>, Error> {
+         let at = usize::from(point == vk::PipelineBindPoint::GRAPHICS);
+         // Bound again where an element was written since it was bound here, on a device whose
+         // commands do not see the write (`Core::rebinds_arrays`). The count is read before the
+@@ -2881,7 +2882,7 @@ impl Building {
+         let writes = core.arrays.writes();
+         let written = core.rebinds_arrays && self.planes_at[at] != writes;
+         if self.planes[at] && !written {
+-            return Ok(false);
++            return Ok(None);
+         }
+         // SAFETY: the device is the set's.
+         let set = unsafe { core.arrays.plane_set_made(&core.device, &core.counters) }?;
+@@ -2889,8 +2890,25 @@ impl Building {
+         // layout (`crate::pipeline::reads_second_planes`), which the device makes exactly where
+         // set 2 has a layout.
+         let (Some(layout), Some(set)) = (core.planes_layout, set) else {
+-            return Ok(false);
++            return Ok(None);
+         };
++        Ok(Some((layout, set, writes)))
++    }
++
++    /// Records a prepared set 2 bind into `command` at `point` and marks set 2 bound.
++    ///
++    /// # Safety
++    ///
++    /// `command` is the current segment's, recording; `point` is compute or graphics; set 1 is
++    /// already bound at `point` with [`Core::arrays_bind_layout`].
++    pub(crate) unsafe fn record_bind_planes(
++        &mut self,
++        core: &Core,
++        command: vk::CommandBuffer,
++        point: vk::PipelineBindPoint,
++        (layout, set, writes): (vk::PipelineLayout, vk::DescriptorSet, u64),
++    ) {
++        let at = usize::from(point == vk::PipelineBindPoint::GRAPHICS);
+         // SAFETY: by the caller; the layout and set 2 are the device's, set 2 of that layout and
+         // update-after-bind.
+         unsafe {
+@@ -2898,6 +2916,36 @@ impl Building {
+         }
+         self.planes[at] = true;
+         self.planes_at[at] = writes;
++    }
++
++    /// Binds set 2, the second-plane array, into `command`, the current segment's command buffer,
++    /// at `point`, the compute or the graphics bind point, where the segment has not bound it
++    /// there: before the segment's first pipeline at that point that reads it
++    /// (`crate::pipeline::reads_second_planes`), where it stays bound across the pipelines after
++    /// it. Sets 0 and 1 must already be bound (or unbound and never bound later without rebinding
++    /// higher sets) with [`Core::arrays_bind_layout`], whose sets 0 and 1 and push range match
++    /// `planes_layout`.
++    ///
++    /// Whether it bound set 2 now, which may leave a higher set bound before it unbound.
++    ///
++    /// Err: [`Error::Vulkan`] where the device makes no pool or set for it.
++    ///
++    /// # Safety
++    ///
++    /// `command` is the current segment's, recording; `point` is compute or graphics; set 1 is
++    /// already bound at `point`.
++    pub(crate) unsafe fn bind_planes(
++        &mut self,
++        core: &Core,
++        command: vk::CommandBuffer,
++        point: vk::PipelineBindPoint,
++    ) -> Result<bool, Error> {
++        // SAFETY: by the caller.
++        let Some(prepared) = (unsafe { self.prepare_planes(core, point) })? else {
++            return Ok(false);
++        };
++        // SAFETY: by the caller.
++        unsafe { self.record_bind_planes(core, command, point, prepared) };
+         Ok(true)
+     }
+ 
+@@ -2937,12 +2985,19 @@ impl Building {
+         command: vk::CommandBuffer,
+         descriptors: &[crate::bound::Descriptor],
+     ) -> Result<(), Error> {
++        let was_bound = self.views.is_bound();
+         let same = self.again.views;
+         // SAFETY: by the caller; the sets are the command buffer's.
+         let written = unsafe {
+             self.views
+                 .bind(core, (command, &mut self.gpu.sets), (descriptors, same))
+         }?;
++        // Vulkan 14.2.2: binding set 0 when set 0 was not previously bound in this command buffer
++        // disturbs sets numbered greater than 0 (sets 1 and 2) at the compute bind point.
++        if !was_bound {
++            self.compute_arrays_bound = false;
++            self.planes[0] = false;
++        }
+         self.again.views = true;
+         self.tally.count(Metric::BoundDispatches);
+         self.tally.count(match written {
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 19159c3c2b1222d9a9fad191261470735024a181..3f24249a4cee001ed2653119235bc3ed9a9185c7 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -2859,6 +2859,13 @@ impl Core {
+         }
+     }
+ 
++    /// The layout used to bind sets 0 and 1: [`Core::planes_layout`] where the device holds set 2,
++    /// else [`Core::layout`]. Compatible with `layout` for sets 0..=1 and with `planes_layout` and
++    /// `inputs_layout` for sets 0..=2.
++    pub(crate) fn arrays_bind_layout(&self) -> vk::PipelineLayout {
++        self.planes_layout.unwrap_or(self.layout)
++    }
++
+     /// The digest of what the device enabled that a compiled stage can depend on
+     /// ([`enables_digest`]). Two devices of one physical device opened with the same
+     /// [`DeviceOptions`] have one, and so do two that differ in the presenting extensions alone;
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 015fb13937b26a367fdcd06572db93668f3a1e70..af57cbaa1d92c0f97e89b72c39df6832f2712098 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -3569,16 +3569,17 @@ impl Building {
+         // SAFETY: the command buffer is the current segment's, recording outside any render pass;
+         // the pipeline is the device's, of its layout, and the window lies in the layout's one
+         // push range, of `PUSH_STAGES`; every buffer a view names is bound in the encoder's slots,
+-        // which the command buffer keeps, or is the ring's.
++        // which the command buffer keeps, or is the ring's. Sets are bound in ascending order
++        // (0 -> 1 -> 2) so binding a lower set never disturbs an already-bound higher set.
+         unsafe {
+-            self.bind_compute(core, command, pipeline);
+-            if planes {
+-                self.bind_planes(core, command, vk::PipelineBindPoint::COMPUTE)?;
+-            }
+             match views.is_empty() {
+                 true => self.count(Metric::AddressDispatches),
+                 false => self.bind_views(core, command, views)?,
+             }
++            self.bind_compute(core, command, pipeline);
++            if planes {
++                self.bind_planes(core, command, vk::PipelineBindPoint::COMPUTE)?;
++            }
+             if !push.is_empty() && self.push_needed(push) {
+                 device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, push);
+             }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e3d3f59f8bba058bcc7af6192b5f83cab5b1c989..3c01456ee753662fca37abef2f7abd4bf7687602 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1037,6 +1037,7 @@ fn update_offsets(
+     layout: &OffsetLayout,
+     dirty: [u32; TABLES],
+     tables: &[Tables; TABLES],
++    nil: u64,
+     vertex: &mut [(u32, vk::Buffer, u64, u64)],
+     push: &mut [u8],
+     last: &mut LastDraw,
+@@ -1050,12 +1051,16 @@ fn update_offsets(
+             for &used in layout.uses(stage, slot) {
+                 match used {
+                     OffsetUse::Address { at, mask } => {
+-                        if let Bound::Buffer { buffer, offset, .. } = held {
+-                            if check_alignment(slot, mask, buffer, *offset).is_err() {
+-                                return false;
++                        match held {
++                            Bound::Buffer { buffer, offset, .. } => {
++                                if check_alignment(slot, mask, buffer, *offset).is_err() {
++                                    return false;
++                                }
+                             }
++                            Bound::Bytes(..) => {}
++                            Bound::Empty => return false,
+                         }
+-                        write_buffer_address(push, at, table, slot, 0);
++                        write_buffer_address(push, at, table, slot, nil);
+                         last.pushes(at, 8);
+                     }
+                     OffsetUse::Bounds(at) => {
+@@ -2100,11 +2105,16 @@ fn begin(
+     if !fragments && building.unordered().is_memory() {
+         building.reached();
+     }
+-    // Set 2, which the load reads, bound before anything is marked or moved: nothing after fails.
+-    if planes_in {
+-        // SAFETY: `command` is the current segment's, recording outside any rendering.
+-        unsafe { building.bind_planes(core, command, vk::PipelineBindPoint::GRAPHICS) }?;
+-    }
++    // Prepare set 2, which the load reads, before anything is marked or moved: nothing after
++    // fails. It is recorded inside `record_ycbcr_rendering` right after set 1 is bound so
++    // binding set 1 never disturbs set 2 (Vulkan 14.2.2).
++    let mut bind_planes_in = match planes_in {
++        true => {
++            // SAFETY: graphics bind point.
++            unsafe { building.prepare_planes(core, vk::PipelineBindPoint::GRAPHICS) }?
++        }
++        false => None,
++    };
+     // The attachments and resolve textures the pass writes, marked after `paying_command`, which
+     // may have split the recording at a signal: the marks are the pass's own segment's
+     // (`crate::over::ManagedOvers`, but for YCbCr planes, marked in `end()` after the store
+@@ -2284,10 +2294,11 @@ fn begin(
+             };
+             // SAFETY: the command buffer records outside any rendering and keeps the texture,
+             // its planes and the image until it retires. The image is in the layout the pass
+-            // renders it in, the planes at home, set 2 bound for a load. The reach fits the
+-            // image and the barrier orders the writes before the main rendering.
++            // renders it in, the planes at home, set 2 bound after set 1 for a load. The reach
++            // fits the image and the barrier orders the writes before the main rendering.
++            let planes = if y.load { bind_planes_in.take() } else { None };
+             unsafe {
+-                record_ycbcr_rendering(core, building, command, draw, &[image], y.reach);
++                record_ycbcr_rendering(core, building, command, draw, planes, &[image], y.reach);
+                 device.cmd_pipeline_barrier2(
+                     command,
+                     &vk::DependencyInfo::default().memory_barriers(&written),
+@@ -2392,6 +2403,7 @@ unsafe fn record_ycbcr_rendering(
+     building: &mut Building,
+     command: vk::CommandBuffer,
+     draw: Option<(vk::Pipeline, u64)>,
++    planes: Option<(vk::PipelineLayout, vk::DescriptorSet, u64)>,
+     attachments: &[vk::RenderingAttachmentInfo<'_>],
+     [width, height]: [u32; 2],
+ ) {
+@@ -2428,17 +2440,21 @@ unsafe fn record_ycbcr_rendering(
+     // reads set 2, which agrees with it up to set 1), its viewport and scissor dynamic.
+     unsafe {
+         device.cmd_begin_rendering(command, &info);
+-        // Set 1 at the command buffer's first graphics pipeline, as a draw binds it.
++        // Set 1 at the command buffer's first graphics pipeline, then set 2 where prepared, in
++        // ascending set order so set 1 never disturbs set 2 (Vulkan 14.2.2).
+         if first {
+             device.cmd_bind_descriptor_sets(
+                 command,
+                 vk::PipelineBindPoint::GRAPHICS,
+-                core.layout,
++                core.arrays_bind_layout(),
+                 1,
+                 &[core.arrays.set()],
+                 &[],
+             );
+         }
++        if let Some(prepared) = planes {
++            building.record_bind_planes(core, command, vk::PipelineBindPoint::GRAPHICS, prepared);
++        }
+         if bind {
+             device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+         }
+@@ -6088,6 +6104,7 @@ impl RenderCommandEncoder {
+                             layout,
+                             self.dirty_offsets,
+                             &self.tables,
++                            self.facts.nil.0,
+                             &mut self.facts.vertex,
+                             &mut self.push,
+                             last,
+@@ -6660,17 +6677,15 @@ impl RenderCommandEncoder {
+             self.fetch_colors = fetch_colors;
+         }
+         self.fetch_tail = separate_fetches && !split_piece;
+-        let (bind, first) =
+-            building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
+-        // Set 2 before the first draw of the command buffer whose pipeline reads it.
+-        if planes {
+-            let point = vk::PipelineBindPoint::GRAPHICS;
+-            // SAFETY: the command buffer is the current segment's, recording inside the pass's
+-            // rendering.
+-            if unsafe { building.bind_planes(&self.core, self.command, point) }? {
+-                self.inputs_bound = false;
++        // Prepare set 2 before the non-failing recording section; recorded right after set 1 so
++        // binding set 1 never disturbs set 2 (Vulkan 14.2.2).
++        let bind_planes = match planes {
++            true => {
++                // SAFETY: graphics bind point.
++                unsafe { building.prepare_planes(&self.core, vk::PipelineBindPoint::GRAPHICS) }?
+             }
+-        }
++            false => None,
++        };
+         // A mesh draw's push bytes and blocks hold its own counts and regions: each fills them.
+         if !self.push_filled || commands || mesh {
+             building.last_draw.push = None;
+@@ -6767,6 +6782,11 @@ impl RenderCommandEncoder {
+         if bits.is_some() {
+             self.dirty &= !(DEPTH | STENCIL | REFERENCE);
+         }
++        // Mutate command-buffer bind tracking only after every fallible step above has succeeded,
++        // so an early `?` error never leaves `building.drawn` set without recording the set-1 and
++        // pipeline binds.
++        let (bind, first) =
++            building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
+         let core = &*self.core;
+         let command = self.command;
+         // SAFETY: the command buffer is inside the pass's rendering, which the pipeline renders
+@@ -6778,13 +6798,24 @@ impl RenderCommandEncoder {
+                 core.device.cmd_bind_descriptor_sets(
+                     command,
+                     vk::PipelineBindPoint::GRAPHICS,
+-                    core.layout,
++                    core.arrays_bind_layout(),
+                     1,
+                     &[core.arrays.set()],
+                     &[],
+                 );
+                 self.inputs_bound = false;
+             }
++            if let Some(prepared) = bind_planes {
++                let building = (self.building.as_deref_mut())
++                    .expect("an encoder holds its command buffer's recording until it ends");
++                building.record_bind_planes(
++                    core,
++                    command,
++                    vk::PipelineBindPoint::GRAPHICS,
++                    prepared,
++                );
++                self.inputs_bound = false;
++            }
+             // Set 3 after sets 1 and 2, whose binds may leave it unbound, for every pipeline
+             // that takes it, with the device's layout of those pipelines, whose sets 0 to 2 and
+             // push range are those of the device's other layouts (`Core::inputs_layout`).
+@@ -9086,6 +9117,7 @@ impl RenderCommandEncoder {
+                         &mut building,
+                         self.command,
+                         Some((y.stored, y.blocks[1])),
++                        None,
+                         if y.halved { &planes[..1] } else { &planes },
+                         y.reach,
+                     );
+@@ -9095,6 +9127,7 @@ impl RenderCommandEncoder {
+                             &mut building,
+                             self.command,
+                             Some((chroma, y.blocks[1])),
++                            None,
+                             &planes[1..],
+                             y.reach.map(|n| n.div_ceil(2)),
+                         );
+@@ -10132,3 +10165,44 @@ mod scissor_tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod offset_patch_tests {
++    use super::{update_offsets, Tables, TABLES};
++    use crate::command::LastDraw;
++    use crate::pipeline::FieldValue;
++    use crate::render::{DrawPlace, OffsetLayout};
++
++    #[test]
++    fn update_offsets_bails_on_empty_address_slot_instead_of_writing_zero() {
++        let layout = OffsetLayout::new(
++            &[(
++                DrawPlace::Push(0),
++                0,
++                FieldValue::BufferAddress { slot: 0, mask: 0 },
++            )],
++            &[],
++            &[],
++        );
++        let tables = std::array::from_fn(|_| Tables::default());
++        let mut dirty = [0u32; TABLES];
++        dirty[0] = 1;
++        let sentinel = [0xaa; 8];
++        let mut push = sentinel;
++        let mut vertex = Vec::new();
++        let mut last = LastDraw::default();
++        assert!(
++            !update_offsets(
++                &layout,
++                dirty,
++                &tables,
++                0xdead_beef,
++                &mut vertex,
++                &mut push,
++                &mut last
++            ),
++            "empty address slot must fall back instead of patching nil/zero address"
++        );
++        assert_eq!(push, sentinel, "bailed patch must leave push bytes intact");
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+index c22c75885d30391e113ebc6d6a87e5290fa3de83..8c92a4fffc3c2366bbbb95afa9871b38c29f92a4 100644
+--- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+@@ -170,6 +170,84 @@ fn of_the_device_accepts_occupancy_binding_only_when_emulating_null_descriptor()
+     ));
+ }
+ 
++#[test]
++fn descriptor_binds_use_arrays_bind_layout_and_write_storage_locks_occupancy_first() {
++    for (name, text) in crate::tests::product_sources() {
++        if matches!(
++            name.as_str(),
++            "bound.rs" | "command.rs" | "render_encoder.rs"
++        ) {
++            let mut rest = text.as_str();
++            while let Some(at) = rest.find("cmd_bind_descriptor_sets(") {
++                rest = &rest[at + "cmd_bind_descriptor_sets(".len()..];
++                let end = rest.find(')').expect("closing paren");
++                let call = &rest[..end];
++                assert!(
++                    !call.contains("core.layout"),
++                    "{name} binds descriptor set with core.layout instead of arrays_bind_layout(): {call}"
++                );
++            }
++        }
++        if name == "render_encoder.rs" {
++            let start = text.find("fn draw_part<").expect("draw_part");
++            let rest = &text[start..];
++            let end = rest[1..]
++                .find("\n    fn ")
++                .map_or(rest.len(), |i| i + 1);
++            let body = &rest[..end];
++            let bind_pos = body
++                .find("building.bind_graphics(")
++                .expect("bind_graphics in draw_part");
++            for fallible in [
++                "building.prepare_planes(",
++                "call_push(",
++                "building.write_ring(",
++                "building.write_ring_placed(",
++                "self.results.resume(",
++                "self.results.hand_over(",
++            ] {
++                let pos = body
++                    .find(fallible)
++                    .unwrap_or_else(|| panic!("{fallible} in draw_part"));
++                assert!(
++                    pos < bind_pos,
++                    "draw_part must call {fallible} before mutating bind state with building.bind_graphics()"
++                );
++            }
++            let set1_pos = body
++                .find("cmd_bind_descriptor_sets(")
++                .expect("set 1 bind in draw_part");
++            let set2_pos = body
++                .find("building.record_bind_planes(")
++                .expect("set 2 bind in draw_part");
++            assert!(
++                bind_pos < set1_pos && set1_pos < set2_pos,
++                "draw_part must record set 1 before set 2 immediately after bind_graphics()"
++            );
++        }
++        if name == "arrays.rs" {
++            let start = text
++                .find("unsafe fn write_storage(")
++                .expect("write_storage");
++            let rest = &text[start..];
++            let end = rest[1..]
++                .find("\n    unsafe fn ")
++                .map_or(rest.len(), |i| i + 1);
++            let body = &rest[..end];
++            let lock_pos = body
++                .find("self.occupancy")
++                .expect("occupancy lock in write_storage");
++            let update_pos = body
++                .find("self.update(")
++                .expect("self.update in write_storage");
++            assert!(
++                lock_pos < update_pos,
++                "write_storage must hold self.occupancy across self.update()"
++            );
++        }
++    }
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use super::refusal;
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 352055f4931a5bb24e1059428f41029ad069d30c..04144d7f07b58b2a3df84589bbdde2c07d10d63e 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2714;
++pub const RUNTIME_VERSION: u32 = 2715;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

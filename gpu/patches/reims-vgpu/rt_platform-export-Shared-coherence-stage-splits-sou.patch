@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 00:23:45 +0800
+Subject: [PATCH] rt_platform: export Shared coherence stage splits, source
+ breakdown, and surface cache hit counts
+
+Tag Copied, Shared Heap, and staged surface scratch blocks with rt::CoherenceSource and control runtime breakdown via REIMS_VGPU_COHERENCE_BREAKDOWN=0|1 (default off, opt in with 1). Export the four stage flush byte counters (reach, retire, event, staging), per-source flush/invalidate breakdown and overlap counters, pure-declared-heap counterfactual deltas, breakdown wall time, and surface cache use/hit counters to degradation counts and append the coherence metrics after existing rtmetrics fields without breaking older trace parsers.
+
+Upstream-Status: Pending
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform.rs   |   2 +-
+ .../src/rt_platform/buffer.rs                 |   1 +
+ .../src/rt_platform/command.rs                |  24 ++-
+ .../src/rt_platform/copied.rs                 |   1 +
+ .../src/rt_platform/device.rs                 | 173 +++++++++++++++++-
+ .../reims-vgpu-vulkan/src/rt_platform/heap.rs |   3 +
+ .../src/graphics/decode/surface_cache.rs      |  22 ++-
+ 7 files changed, 216 insertions(+), 10 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+index 3cd2121172fb32cbb9e4db739ba8856680c5df40..591a5fde69fb784efa99df5fa9da5210969ce4f6 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+@@ -803,7 +803,7 @@ mod tests {
+         }
+         let metrics = lines("rtmetrics");
+         assert!(!metrics.is_empty(), "{text}");
+-        assert!(metrics.iter().all(|f| f.len() == 26), "{text}");
++        assert!(metrics.iter().all(|f| f.len() == 45), "{text}");
+         let counts = lines("rtcounts");
+         assert_eq!(counts.len(), metrics.len(), "{text}");
+         assert!(
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 488addf737f1eb462323b2b60a16ffcddbbbfd2b..d9cccea7dd23c6fe3990978b5f6646a834e8200a 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -1188,6 +1188,7 @@ pub fn scratch_of_length(
+     let allocated = pool_allocations_here();
+     let began = clock.now_mono();
+     let block = take(device, sel, rt::MemoryClass::Shared, length).ok()?;
++    block.set_coherence_source(rt::CoherenceSource::SurfaceStaging);
+     let taken = clock.now_mono();
+     let allocations = pool_allocations_here().wrapping_sub(allocated);
+     let made = device.rt().new_buffer(block.id, 0, length, None);
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 0176e2b112f1760f4adc7086120a150f004e5ea8..f3e527cf9ddb78f2859ac7250f546e7f28ebadba 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -346,7 +346,10 @@ fn trace_metrics(now: u64) {
+     // main pipeline no finish had made, their nanoseconds and the longest. A value added goes at
+     // the end, after those a reader of an older trace knows. The appended coherence fields are
+     // flush/invalidate wall-clock nanoseconds (including driver waits), flush calls/bytes,
+-    // invalidate calls/bytes, then failed calls. All are cumulative, not CPU time.
++    // invalidate calls/bytes, failed calls, then the four stage flush byte totals (reach, retire,
++    // event, staging), followed by per-source flush/invalidate breakdown bytes (other, copied,
++    // heap, surface staging, runtime staging, overlap), pure-declared-heap flush/invalidate
++    // counterfactual deltas, and breakdown wall nanoseconds. All are cumulative, not CPU time.
+     trace::event_at(
+         now,
+         "rtmetrics",
+@@ -376,6 +379,25 @@ fn trace_metrics(now: u64) {
+             m.shared_invalidates,
+             m.shared_invalidated_bytes,
+             m.shared_coherence_failures,
++            m.shared_reach_flushed_bytes,
++            m.shared_retire_flushed_bytes,
++            m.shared_event_flushed_bytes,
++            m.shared_staging_flushed_bytes,
++            m.shared_flush_other_bytes,
++            m.shared_flush_copied_bytes,
++            m.shared_flush_heap_bytes,
++            m.shared_flush_surface_staging_bytes,
++            m.shared_flush_runtime_staging_bytes,
++            m.shared_flush_overlap_bytes,
++            m.shared_invalidate_other_bytes,
++            m.shared_invalidate_copied_bytes,
++            m.shared_invalidate_heap_bytes,
++            m.shared_invalidate_surface_staging_bytes,
++            m.shared_invalidate_runtime_staging_bytes,
++            m.shared_invalidate_overlap_bytes,
++            m.shared_pure_declared_heap_flush_delta_bytes,
++            m.shared_pure_declared_heap_invalidate_delta_bytes,
++            m.shared_breakdown_nanos,
+         ],
+     );
+     trace::event_at(now, "rtcounts", &counts(&m));
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..966fc7cb4e5dcce10f24ac4d818a581c7320fc21 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -819,6 +819,7 @@ pub(super) unsafe fn import(
+         }
+     };
+     let block = block.map_err(Uncopied::Rt)?;
++    block.set_coherence_source(rt::CoherenceSource::Copied);
+     let copy = block.contents.ok_or(Uncopied::Unmapped)?;
+     // The host writes the copy only here, as it syncs it, and announces each write to rt
+     // ("Announced to rt"): rt then copies a texture over it in an image of its own in only after
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index c3bb64cb789bd05ea088e4d8fd06b7c19df7fdc5..d1e99313cdb2101408600ab7522b75f2e04fc606 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1116,6 +1116,52 @@ pub const SHARED_FLUSH_NS_CODE: &str = "rt-shared-flush-ns";
+ /// Wall-clock nanoseconds inside rt's mapped-memory invalidate calls, including driver waits.
+ pub const SHARED_INVALIDATE_NS_CODE: &str = "rt-shared-invalidate-ns";
+ 
++/// Flushed Shared bytes before submissions (`Metrics::shared_reach_flushed_bytes`).
++pub const SHARED_REACH_FLUSHED_BYTES_CODE: &str = "rt-shared-reach-flushed-bytes";
++/// Flushed Shared bytes at command-buffer retirements (`Metrics::shared_retire_flushed_bytes`).
++pub const SHARED_RETIRE_FLUSHED_BYTES_CODE: &str = "rt-shared-retire-flushed-bytes";
++/// Flushed Shared bytes at shared-event signal settles (`Metrics::shared_event_flushed_bytes`).
++pub const SHARED_EVENT_FLUSHED_BYTES_CODE: &str = "rt-shared-event-flushed-bytes";
++/// Flushed Shared bytes in runtime staging (`Metrics::shared_staging_flushed_bytes`).
++pub const SHARED_STAGING_FLUSHED_BYTES_CODE: &str = "rt-shared-staging-flushed-bytes";
++
++/// Flushed Shared bytes attributed to untagged/other blocks (`REIMS_VGPU_COHERENCE_BREAKDOWN`).
++pub const SHARED_FLUSH_OTHER_BYTES_CODE: &str = "rt-shared-flush-other-bytes";
++/// Flushed Shared bytes attributed to Copied blocks.
++pub const SHARED_FLUSH_COPIED_BYTES_CODE: &str = "rt-shared-flush-copied-bytes";
++/// Flushed Shared bytes attributed to runtime-allocated Shared heaps.
++pub const SHARED_FLUSH_HEAP_BYTES_CODE: &str = "rt-shared-flush-heap-bytes";
++/// Flushed Shared bytes attributed to staged IOSurface scratch pieces.
++pub const SHARED_FLUSH_SURFACE_STAGING_BYTES_CODE: &str = "rt-shared-flush-surface-staging-bytes";
++/// Flushed Shared bytes attributed to runtime staging regions.
++pub const SHARED_FLUSH_RUNTIME_STAGING_BYTES_CODE: &str = "rt-shared-flush-runtime-staging-bytes";
++/// Cross-source overlap bytes for Shared flushes.
++pub const SHARED_FLUSH_OVERLAP_BYTES_CODE: &str = "rt-shared-flush-overlap-bytes";
++
++/// Invalidated Shared bytes attributed to untagged/other blocks.
++pub const SHARED_INVALIDATE_OTHER_BYTES_CODE: &str = "rt-shared-invalidate-other-bytes";
++/// Invalidated Shared bytes attributed to Copied blocks.
++pub const SHARED_INVALIDATE_COPIED_BYTES_CODE: &str = "rt-shared-invalidate-copied-bytes";
++/// Invalidated Shared bytes attributed to runtime-allocated Shared heaps.
++pub const SHARED_INVALIDATE_HEAP_BYTES_CODE: &str = "rt-shared-invalidate-heap-bytes";
++/// Invalidated Shared bytes attributed to staged IOSurface scratch pieces.
++pub const SHARED_INVALIDATE_SURFACE_STAGING_BYTES_CODE: &str =
++    "rt-shared-invalidate-surface-staging-bytes";
++/// Invalidated Shared bytes attributed to runtime staging regions.
++pub const SHARED_INVALIDATE_RUNTIME_STAGING_BYTES_CODE: &str =
++    "rt-shared-invalidate-runtime-staging-bytes";
++/// Cross-source overlap bytes for Shared invalidates.
++pub const SHARED_INVALIDATE_OVERLAP_BYTES_CODE: &str = "rt-shared-invalidate-overlap-bytes";
++
++/// Net extra flushed bytes from pure-declared Shared heaps after range merging.
++pub const SHARED_PURE_DECLARED_HEAP_FLUSH_DELTA_BYTES_CODE: &str =
++    "rt-shared-pure-declared-heap-flush-delta-bytes";
++/// Net extra invalidated bytes from pure-declared Shared heaps after range merging.
++pub const SHARED_PURE_DECLARED_HEAP_INVALIDATE_DELTA_BYTES_CODE: &str =
++    "rt-shared-pure-declared-heap-invalidate-delta-bytes";
++/// Wall nanoseconds spent computing diagnostic coherence breakdown.
++pub const SHARED_BREAKDOWN_NS_CODE: &str = "rt-shared-breakdown-ns";
++
+ /// The code of rt's makes of a texture in place over host memory that copied the bytes under it
+ /// out and back, each counted once its wait returned (`Metrics::restoring_makes`), an amount on
+ /// the counts line ([`fold_metrics`]; the module's docs, "Its restoring makes' waits").
+@@ -1609,8 +1655,8 @@ const UNKEPT_KIND_METRICS: usize = 16;
+ /// during frees and their time, the tiled textures' fills and their bytes, the over-copies of the
+ /// copy-ins and those draws took for rows, the rows' contents, their time, those no dispatch
+ /// runs and the dispatches that reached rows, and the imports held and rt's submissions that
+-/// settled them, and the coherence calls' wall time.
+-const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 146;
++/// settled them, and the coherence calls' wall time, stage splits, and breakdown.
++const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 165;
+ 
+ /// The metrics the counts line carries at their highest ([`highest_metrics`]): rt's maxima since
+ /// a device was made.
+@@ -2303,6 +2349,70 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
+         (SHARED_COHERENCE_FAILURES_CODE, m.shared_coherence_failures),
+         (SHARED_FLUSH_NS_CODE, m.shared_flush_nanos),
+         (SHARED_INVALIDATE_NS_CODE, m.shared_invalidate_nanos),
++        (
++            SHARED_REACH_FLUSHED_BYTES_CODE,
++            m.shared_reach_flushed_bytes,
++        ),
++        (
++            SHARED_RETIRE_FLUSHED_BYTES_CODE,
++            m.shared_retire_flushed_bytes,
++        ),
++        (
++            SHARED_EVENT_FLUSHED_BYTES_CODE,
++            m.shared_event_flushed_bytes,
++        ),
++        (
++            SHARED_STAGING_FLUSHED_BYTES_CODE,
++            m.shared_staging_flushed_bytes,
++        ),
++        (SHARED_FLUSH_OTHER_BYTES_CODE, m.shared_flush_other_bytes),
++        (SHARED_FLUSH_COPIED_BYTES_CODE, m.shared_flush_copied_bytes),
++        (SHARED_FLUSH_HEAP_BYTES_CODE, m.shared_flush_heap_bytes),
++        (
++            SHARED_FLUSH_SURFACE_STAGING_BYTES_CODE,
++            m.shared_flush_surface_staging_bytes,
++        ),
++        (
++            SHARED_FLUSH_RUNTIME_STAGING_BYTES_CODE,
++            m.shared_flush_runtime_staging_bytes,
++        ),
++        (
++            SHARED_FLUSH_OVERLAP_BYTES_CODE,
++            m.shared_flush_overlap_bytes,
++        ),
++        (
++            SHARED_INVALIDATE_OTHER_BYTES_CODE,
++            m.shared_invalidate_other_bytes,
++        ),
++        (
++            SHARED_INVALIDATE_COPIED_BYTES_CODE,
++            m.shared_invalidate_copied_bytes,
++        ),
++        (
++            SHARED_INVALIDATE_HEAP_BYTES_CODE,
++            m.shared_invalidate_heap_bytes,
++        ),
++        (
++            SHARED_INVALIDATE_SURFACE_STAGING_BYTES_CODE,
++            m.shared_invalidate_surface_staging_bytes,
++        ),
++        (
++            SHARED_INVALIDATE_RUNTIME_STAGING_BYTES_CODE,
++            m.shared_invalidate_runtime_staging_bytes,
++        ),
++        (
++            SHARED_INVALIDATE_OVERLAP_BYTES_CODE,
++            m.shared_invalidate_overlap_bytes,
++        ),
++        (
++            SHARED_PURE_DECLARED_HEAP_FLUSH_DELTA_BYTES_CODE,
++            m.shared_pure_declared_heap_flush_delta_bytes,
++        ),
++        (
++            SHARED_PURE_DECLARED_HEAP_INVALIDATE_DELTA_BYTES_CODE,
++            m.shared_pure_declared_heap_invalidate_delta_bytes,
++        ),
++        (SHARED_BREAKDOWN_NS_CODE, m.shared_breakdown_nanos),
+         (RESTORING_MAKES_CODE, m.restoring_makes),
+         (RESTORING_MAKE_DRAIN_NS_CODE, m.restoring_make_drain_nanos),
+         (RESTORING_MAKE_WAIT_NS_CODE, m.restoring_make_wait_nanos),
+@@ -2926,6 +3036,11 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     // helper's device takes too, leaves it out.
+     options.host_memory_limit = host_memory_limit;
+     let device = rt::Device::new(physical, options)?;
++    // Fine-grained Shared coherence breakdown by block source and pure-declared-heap delta.
++    // Set REIMS_VGPU_COHERENCE_BREAKDOWN=1 for the additional diagnostic work.
++    device.set_coherence_breakdown(
++        std::env::var("REIMS_VGPU_COHERENCE_BREAKDOWN").as_deref() == Ok("1"),
++    );
+     // Where it binds no several dma-bufs behind one buffer, a view more than one holds is mapped
+     // from its files from the first (`buffer`'s docs, "Pages no pin takes").
+     #[cfg(any(target_os = "linux", target_os = "android"))]
+@@ -5528,6 +5643,60 @@ mod tests {
+         );
+     }
+ 
++    /// Stage-split and source-breakdown coherence counters fold once per rise.
++    #[test]
++    fn coherence_stage_and_source_breakdown_fold_by_their_rise() {
++        let codes = [
++            SHARED_REACH_FLUSHED_BYTES_CODE,
++            SHARED_RETIRE_FLUSHED_BYTES_CODE,
++            SHARED_EVENT_FLUSHED_BYTES_CODE,
++            SHARED_STAGING_FLUSHED_BYTES_CODE,
++            SHARED_FLUSH_COPIED_BYTES_CODE,
++            SHARED_FLUSH_HEAP_BYTES_CODE,
++            SHARED_FLUSH_SURFACE_STAGING_BYTES_CODE,
++            SHARED_FLUSH_RUNTIME_STAGING_BYTES_CODE,
++            SHARED_FLUSH_OTHER_BYTES_CODE,
++            SHARED_FLUSH_OVERLAP_BYTES_CODE,
++            SHARED_INVALIDATE_COPIED_BYTES_CODE,
++            SHARED_PURE_DECLARED_HEAP_FLUSH_DELTA_BYTES_CODE,
++            SHARED_PURE_DECLARED_HEAP_INVALIDATE_DELTA_BYTES_CODE,
++            SHARED_BREAKDOWN_NS_CODE,
++        ];
++        let counts = || {
++            let all = crate::answer::degradation_counts();
++            codes.map(|code| all.iter().find(|(c, _)| c == code).map_or(0, |&(_, n)| n))
++        };
++        let before = counts();
++        let mut m = rt::Metrics::default();
++        let mut folded = [0; FOLDED_METRICS];
++        m.shared_reach_flushed_bytes = 4_096;
++        m.shared_retire_flushed_bytes = 2_048;
++        m.shared_event_flushed_bytes = 1_024;
++        m.shared_staging_flushed_bytes = 512;
++        m.shared_flush_copied_bytes = 4_096;
++        m.shared_flush_heap_bytes = 2_048;
++        m.shared_flush_surface_staging_bytes = 1_024;
++        m.shared_flush_runtime_staging_bytes = 512;
++        m.shared_flush_other_bytes = 256;
++        m.shared_flush_overlap_bytes = 256;
++        m.shared_invalidate_copied_bytes = 2_048;
++        m.shared_pure_declared_heap_flush_delta_bytes = 2_048;
++        m.shared_pure_declared_heap_invalidate_delta_bytes = 1_024;
++        m.shared_breakdown_nanos = 900;
++        fold(&mut folded, folded_counts(&m));
++        fold(&mut folded, folded_counts(&m));
++        m.shared_reach_flushed_bytes += 1_024;
++        m.shared_breakdown_nanos += 100;
++        fold(&mut folded, folded_counts(&m));
++        assert_eq!(
++            std::array::from_fn::<_, 14, _>(|i| counts()[i] - before[i]),
++            [
++                5_120, 2_048, 1_024, 512, 4_096, 2_048, 1_024, 512, 256, 256, 2_048, 2_048, 1_024,
++                1_000
++            ]
++        );
++    }
++
+     /// The longest first-use wait goes to the counts at its longest over the process's devices
+     /// ([`note_highest_metrics`]), as the heaviest render stage does: counted by its rise over the
+     /// longest counted, so a device whose longest is shorter leaves the count as it was.
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+index 36d1b56515185c21a7692b325bc2dfa3e8d2a23c..92e2397c10c1b758e11b0b30d587bd59de4e7e4c 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+@@ -303,6 +303,9 @@ fn zeroed(
+     size: u64,
+ ) -> Result<rt::Block, NilCause> {
+     let block = take(device, sel, class, size)?;
++    if class == rt::MemoryClass::Shared {
++        block.set_coherence_source(rt::CoherenceSource::Heap);
++    }
+     match block.contents {
+         Some(at) => {
+             // SAFETY: the block is this call's alone, mapped for its life, and its `len`, the size
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index a70b5a1ddefad5a08777044e241e4f545e393a81..c152ac18d92c8245bef3fe39b335bbdde9266dfc 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -6033,6 +6033,7 @@ impl<P: Platform> SurfaceCaches<P> {
+         let Some((held, host)) = self.will_hold(block) else {
+             return (None, Ok((false, None)));
+         };
++        reims_vgpu_vulkan::answer::count_kind(SURFACE_CACHE_USES);
+         let older = held.is_none_or(|held| u.cpu_gen > held);
+         let host_wrote = self.watched.writes(block) > host;
+         self.settle(block, u);
+@@ -6070,12 +6071,15 @@ impl<P: Platform> SurfaceCaches<P> {
+             } else {
+                 filled = self.fill(device, block, u.cpu_gen).map(|_| ());
+             }
+-        } else if self.fills_shapes(u, video, decoded, encoded) || takes_pages {
+-            self.counts.buffer_refills_named += u64::from(takes_pages);
+-            if waits {
+-                self.defer_shapes_fill(device, block);
+-            } else {
+-                filled = self.fill_shapes(device, block).map(|_| ());
++        } else {
++            reims_vgpu_vulkan::answer::count_kind(SURFACE_CACHE_HITS);
++            if self.fills_shapes(u, video, decoded, encoded) || takes_pages {
++                self.counts.buffer_refills_named += u64::from(takes_pages);
++                if waits {
++                    self.defer_shapes_fill(device, block);
++                } else {
++                    filled = self.fill_shapes(device, block).map(|_| ());
++                }
+             }
+         }
+         let count = self.hold(block, u.flags & RGFX_SURFACE_USE_WRITES != 0);
+@@ -15902,6 +15906,12 @@ const DOWNLOADS: StagedCodes = StagedCodes {
+ /// copies' per-frame share falls out of ([`Caches::count_present`]).
+ const PRESENTS: &str = "rt-presents";
+ 
++/// Cached surface uses seen at command-buffer begin (`SurfaceCaches::before_one`).
++const SURFACE_CACHE_USES: &str = "rt-surface-cache-uses";
++
++/// Cached surface uses that hit an up-to-date cache without filling from pages.
++const SURFACE_CACHE_HITS: &str = "rt-surface-cache-hits";
++
+ /// The KiB of texels the staged downloads left as the pages hold them, as no copy of the host's
+ /// into the cache wrote them since its last copy out or fill (the module doc, "Written
+ /// ranges").

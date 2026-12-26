@@ -1,0 +1,490 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:04:25 +0800
+Subject: [PATCH] rt_platform: retain pipeline function names for device-loss
+ fault logs
+
+Record tagged guest compute and render pipeline function names inside name_compute_pipeline and name_render_pipeline, and append them to pipeline state IDs in both Recent::text() and DeviceLoss::lost_in_flight().
+
+Keep still-live pipeline states in an unbounded live map until Drop on RtComputePipeline / RtRenderPipeline moves their tags into a bounded FIFO released history (16,384 entries), so long-lived boot pipelines (e.g. WindowServer) are never evicted by short-lived pipeline churn while released pipelines remain bounded.
+
+This makes device-loss logs report the exact library hash, function index, and Metal function names of in-flight and recent pipelines without requiring --trace-pipelines, while leaving output unchanged when a synthetic pipeline ID has no registered name.
+
+Upstream-Status: Pending
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ .../src/rt_platform/command.rs                |  64 +++-
+ .../src/rt_platform/fault.rs                  | 307 +++++++++++++++++-
+ .../src/rt_platform/pipeline.rs               |   6 +
+ .../src/rt_platform/render_pipeline.rs        |   6 +
+ 4 files changed, 360 insertions(+), 23 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index f3e527cf9ddb78f2859ac7250f546e7f28ebadba..06c30089d50c45aab3c1d8d5dc1f2dc6ad62a1c0 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -737,6 +737,27 @@ struct LossCause {
+     timing: Option<rt::LossTiming>,
+ }
+ 
++/// Formats the `rt-device-lost-in-flight` line for a guest command buffer `work` on `gpu`,
++/// appending registered Metal function names to pipeline state IDs when known.
++fn format_lost_in_flight_work(gpu: &str, work: &WorkNames) -> String {
++    let named = |id: u64| match id {
++        0 => "none".to_owned(),
++        id => match super::fault::pipeline_functions(id) {
++            Some(functions) => format!("{id:#x} ({functions})"),
++            None => format!("{id:#x}"),
++        },
++    };
++    let (compute, render) = work.firsts();
++    format!(
++        "reims-vgpu: the guest's command buffer {:#x} was lost in flight on the rt platform's \
++         device on {gpu}, its encoders' first compute pipeline state {} and first render pipeline \
++         state {} ({DEVICE_LOST_IN_FLIGHT})\n",
++        work.cb(),
++        named(compute),
++        named(render)
++    )
++}
++
+ /// A device's loss as its command buffers see it (the module's docs, "What a completed handler
+ /// learns" and "A lost device's line"), which each of them keeps.
+ pub struct DeviceLoss {
+@@ -834,22 +855,7 @@ impl DeviceLoss {
+                  ({DEVICE_LOST_IN_FLIGHT})\n",
+                 self.gpu
+             ),
+-            (std::cmp::Ordering::Less, Some(work)) => {
+-                let named = |id: u64| match id {
+-                    0 => "none".to_owned(),
+-                    id => format!("{id:#x}"),
+-                };
+-                let (compute, render) = work.firsts();
+-                format!(
+-                    "reims-vgpu: the guest's command buffer {:#x} was lost in flight on the rt \
+-                     platform's device on {}, its encoders' first compute pipeline state {} and \
+-                     first render pipeline state {} ({DEVICE_LOST_IN_FLIGHT})\n",
+-                    work.cb(),
+-                    self.gpu,
+-                    named(compute),
+-                    named(render)
+-                )
+-            }
++            (std::cmp::Ordering::Less, Some(work)) => format_lost_in_flight_work(&self.gpu, work),
+             (std::cmp::Ordering::Less, None) => {
+                 let encoders = match self.flights.told(flight) {
+                     Some(encoders) => format!(", {encoders}"),
+@@ -2384,6 +2390,32 @@ mod tests {
+         assert_eq!(counted(DEVICE_LOST_IN_FLIGHT), before + 11);
+     }
+ 
++    #[test]
++    fn lost_in_flight_includes_registered_pipeline_function_names() {
++        let gpu = "D GPU (1234:def1)";
++        let compute_id = 0x900_0000_00b1;
++        let render_id = 0x900_0000_00b2;
++        super::super::fault::record_pipeline_name(
++            compute_id,
++            "kernel liba.air #7 downsample_k".to_owned(),
++        );
++        super::super::fault::record_pipeline_name(
++            render_id,
++            "vertex libb.air #0 vs_main, fragment libb.air #1 fs_main".to_owned(),
++        );
++        let work = WorkNames::new(0x900_0000_00c0);
++        work.note_firsts(compute_id, render_id);
++        let line = format_lost_in_flight_work(gpu, &work);
++        assert_eq!(
++            line,
++            "reims-vgpu: the guest's command buffer 0x900000000c0 was lost in flight on the rt \
++             platform's device on D GPU (1234:def1), its encoders' first compute pipeline state \
++             0x900000000b1 (kernel liba.air #7 downsample_k) and first render pipeline state \
++             0x900000000b2 (vertex libb.air #0 vs_main, fragment libb.air #1 fs_main) \
++             (rt-device-lost-in-flight)\n"
++        );
++    }
++
+     /// The lost devices' lines the process wrote that hold `part`.
+     fn said_lost(part: &str) -> Vec<String> {
+         (SAID_LOST.lock().iter())
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
+index a513f13579f90841141571122cd3da304af560a0..b2aac7d3f030531082d0e520ddc97cea577771fe 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
+@@ -179,7 +179,7 @@
+ //! access lay in no live object and no mapped block the host saw.
+ 
+ use std::collections::{BTreeMap, BTreeSet, VecDeque};
+-use std::sync::Arc;
++use std::sync::{Arc, OnceLock};
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+ use std::time::Duration;
+ 
+@@ -772,17 +772,128 @@ pub fn name_role_texture(texture: &RtObj<RtTexture>, role: Role) {
+     texture.named().name_role(role);
+ }
+ 
++/// Maximum number of *released* tagged guest pipeline states whose function names are retained in
++/// the FIFO history for device-loss diagnostics. Still-live pipeline states are kept in a separate
++/// map until dropped so long-lived boot pipelines (e.g. WindowServer) are never evicted by
++/// short-lived pipeline churn.
++const PIPELINE_NAMES_KEPT: usize = 16_384;
++
++/// Pipeline function-name table from guest pipeline state object id (`tag`) to its formatted
++/// function name(s): live pipelines stay resident until dropped; dropped pipelines move into a
++/// bounded FIFO history (`limit`).
++struct PipelineNames {
++    limit: usize,
++    live: BTreeMap<u64, String>,
++    released: BTreeMap<u64, String>,
++    released_order: VecDeque<u64>,
++}
++
++impl PipelineNames {
++    fn new(limit: usize) -> Self {
++        Self {
++            limit,
++            live: BTreeMap::new(),
++            released: BTreeMap::new(),
++            released_order: VecDeque::new(),
++        }
++    }
++
++    fn record(&mut self, id: u64, summary: String) {
++        if id == 0 || summary.is_empty() {
++            return;
++        }
++        if self.released.remove(&id).is_some()
++            && let Some(pos) = self.released_order.iter().position(|&x| x == id)
++        {
++            self.released_order.remove(pos);
++        }
++        self.live.insert(id, summary);
++    }
++
++    fn release(&mut self, id: u64) {
++        if id == 0 {
++            return;
++        }
++        let Some(summary) = self.live.remove(&id) else {
++            return;
++        };
++        if self.limit == 0 {
++            return;
++        }
++        if self.released.insert(id, summary).is_none() {
++            self.released_order.push_back(id);
++            while self.released_order.len() > self.limit {
++                if let Some(evicted) = self.released_order.pop_front() {
++                    self.released.remove(&evicted);
++                }
++            }
++        }
++    }
++
++    fn get(&self, id: u64) -> Option<String> {
++        if id == 0 {
++            return None;
++        }
++        self.live
++            .get(&id)
++            .or_else(|| self.released.get(&id))
++            .cloned()
++    }
++}
++
++static PIPELINE_NAMES: OnceLock<Mutex<PipelineNames>> = OnceLock::new();
++
++fn pipeline_names_table() -> &'static Mutex<PipelineNames> {
++    PIPELINE_NAMES.get_or_init(|| Mutex::new(PipelineNames::new(PIPELINE_NAMES_KEPT)))
++}
++
++pub(super) fn record_pipeline_name(id: u64, summary: String) {
++    if id == 0 || summary.is_empty() {
++        return;
++    }
++    pipeline_names_table().lock().record(id, summary);
++}
++
++/// Moves a dropped pipeline state's tag from the live set into the bounded FIFO released history.
++pub(super) fn release_pipeline_name(id: u64) {
++    if id == 0 {
++        return;
++    }
++    pipeline_names_table().lock().release(id);
++}
++
++/// The formatted Metal function name(s) recorded for guest pipeline state `id`, if known.
++pub(super) fn pipeline_functions(id: u64) -> Option<String> {
++    if id == 0 {
++        return None;
++    }
++    pipeline_names_table().lock().get(id)
++}
++
+ /// Tells `state` the guest's id `id`, under which a decoder's table stores it: rt's tag of the
+ /// state, which rt's record of the command buffers that set it names it by (the module's docs,
+-/// "rt's record of the last command buffers"). One store.
++/// "rt's record of the last command buffers"), and records its kernel name in the bounded
++/// device-loss lookup table so fault logs name the shader even without `--trace-pipelines`.
+ pub fn name_compute_pipeline(state: &RtObj<RtComputePipeline>, id: u64) {
+     state.rt().set_tag(id);
++    if let Some(kernel) = state.kernel() {
++        record_pipeline_name(id, format!("kernel {kernel}"));
++    }
+ }
+ 
+ /// Tells `state` the guest's id `id`, under which a decoder's table stores it: rt's tag of the
+-/// state, as [`name_compute_pipeline`]. One store.
++/// state, as [`name_compute_pipeline`], and records its stage function names for device-loss logs.
+ pub fn name_render_pipeline(state: &RtObj<RtRenderPipeline>, id: u64) {
+     state.rt().set_tag(id);
++    let functions = state.functions();
++    if !functions.is_empty() {
++        let text = functions
++            .into_iter()
++            .map(|(role, name)| format!("{role} {name}"))
++            .collect::<Vec<_>>()
++            .join(", ");
++        record_pipeline_name(id, text);
++    }
+ }
+ 
+ /// One command buffer of rt's record of a queue's last command buffers committed (rt's
+@@ -858,10 +969,16 @@ impl Recent {
+                 };
+                 match tag {
+                     0 => format!("a {kind} pipeline state no guest id tags (the host's own)"),
+-                    id => format!(
+-                        "{kind} pipeline state {id:#x} of context {}",
+-                        context_of(id)
+-                    ),
++                    id => match pipeline_functions(id) {
++                        Some(functions) => format!(
++                            "{kind} pipeline state {id:#x} of context {} ({functions})",
++                            context_of(id)
++                        ),
++                        None => format!(
++                            "{kind} pipeline state {id:#x} of context {}",
++                            context_of(id)
++                        ),
++                    },
+                 }
+             });
+             named.collect::<Vec<_>>().join(", ")
+@@ -3955,4 +4072,180 @@ mod tests {
+         let empty = FaultWatch::new(Arc::default(), KnownBlocks::default(), Vec::new);
+         assert_eq!(empty.lines("GPU (1002:744c)", None, LOSS), lines[..1]);
+     }
++
++    #[test]
++    fn pipeline_names_table_keeps_live_pipelines_and_evicts_released_fifo() {
++        let mut table = PipelineNames::new(2);
++        table.record(0, "kernel ignored".to_owned());
++        table.record(0x100_0000_0001, String::new());
++        assert_eq!(table.get(0), None);
++        assert_eq!(table.get(0x100_0000_0001), None);
++
++        // Long-lived boot pipeline stays live past `limit` while short-lived pipelines churn.
++        let boot_id = 0x100_0000_0017;
++        table.record(boot_id, "vertex boot_vs, fragment boot_fs".to_owned());
++
++        for i in 1..=5u64 {
++            let short_id = 0x200_0000_0000 + i;
++            table.record(short_id, format!("kernel short_{i}"));
++            table.release(short_id);
++        }
++
++        // The live boot pipeline is never evicted by released pipeline churn.
++        assert_eq!(
++            table.get(boot_id).as_deref(),
++            Some("vertex boot_vs, fragment boot_fs")
++        );
++        // Only the last `limit` (2) released pipelines remain in the FIFO history.
++        assert_eq!(table.get(0x200_0000_0001), None);
++        assert_eq!(table.get(0x200_0000_0003), None);
++        assert_eq!(table.get(0x200_0000_0004).as_deref(), Some("kernel short_4"));
++        assert_eq!(table.get(0x200_0000_0005).as_deref(), Some("kernel short_5"));
++
++        // Overwriting a live key updates it in place; re-recording a released key promotes it
++        // back to live without leaving a stale duplicate in `released_order`.
++        table.record(boot_id, "vertex boot_vs2, fragment boot_fs2".to_owned());
++        assert_eq!(
++            table.get(boot_id).as_deref(),
++            Some("vertex boot_vs2, fragment boot_fs2")
++        );
++        table.record(0x200_0000_0004, "kernel short_4_reborn".to_owned());
++        table.release(0x200_0000_0004);
++        table.release(boot_id);
++        // Releasing 4 then boot_id evicts 5 (oldest in released), leaving 4 and boot_id.
++        assert_eq!(table.get(0x200_0000_0005), None);
++        assert_eq!(
++            table.get(0x200_0000_0004).as_deref(),
++            Some("kernel short_4_reborn")
++        );
++        assert_eq!(
++            table.get(boot_id).as_deref(),
++            Some("vertex boot_vs2, fragment boot_fs2")
++        );
++    }
++
++    #[test]
++    fn recent_lines_include_registered_pipeline_function_names() {
++        let compute_id = 0x900_0000_00a1;
++        let render_id = 0x900_0000_00a2;
++        record_pipeline_name(compute_id, "kernel lib1.air #3 blur_pass".to_owned());
++        record_pipeline_name(
++            render_id,
++            "vertex lib2.air #0 quad_vs, fragment lib2.air #1 composite_fs".to_owned(),
++        );
++        let at = 5_000 * MS;
++        let recent = Recent {
++            queue: 1,
++            tag: 0x900_0000_0099,
++            committed: at - 10 * MS,
++            retired: false,
++            error: None,
++            binds: 2,
++            first: vec![
++                rt::BoundState::Compute(compute_id),
++                rt::BoundState::Render(render_id),
++            ],
++            last: Vec::new(),
++            at,
++        };
++        let text = recent.text();
++        assert!(
++            text.contains(
++                "compute pipeline state 0x900000000a1 of context 9 (kernel lib1.air #3 blur_pass)"
++            ),
++            "got: {text}"
++        );
++        assert!(
++            text.contains(
++                "render pipeline state 0x900000000a2 of context 9 \
++                 (vertex lib2.air #0 quad_vs, fragment lib2.air #1 composite_fs)"
++            ),
++            "got: {text}"
++        );
++    }
++
++    #[test]
++    fn dropped_pipelines_move_from_live_to_released_in_name_table_on_vulkan() {
++        use crate::core::platform::device::GpuDevice as _;
++        use crate::core::platform::resource::Library as _;
++        use crate::core::platform::values::{ColorAttachmentDesc, FullRenderPipelineDesc};
++        use crate::core::raise::OnFault;
++
++        const NUMBERED: &[u8] =
++            include_bytes!(concat!(env!("OUT_DIR"), "/numbered_samplers.metallib"));
++
++        let platform = super::super::RtPlatform::new();
++        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
++        let library = device
++            .new_library(NUMBERED)
++            .expect("never a raise")
++            .expect("a metallib")
++            .expect("a library");
++        let on = OnFault::Return;
++        let func = |name: &str| {
++            library
++                .new_function(on, name)
++                .expect("never a raise")
++                .expect("function")
++        };
++
++        let compute_tag = 0x700_0000_00c1;
++        let render_tag = 0x700_0000_00c2;
++
++        let kernel = func("numbered_read");
++        let compute = super::super::pipeline::of_function(&device, &kernel)
++            .expect("compute pipeline");
++        name_compute_pipeline(&compute, compute_tag);
++
++        let vertex = func("numbered_vertex");
++        let fragment = func("numbered_fragment_read");
++        let mut desc = FullRenderPipelineDesc::new(&vertex, Some(&fragment));
++        desc.colors = vec![(
++            0,
++            ColorAttachmentDesc {
++                pixel_format: 70,
++                ..ColorAttachmentDesc::default()
++            },
++        )];
++        let render = device
++            .new_render_pipeline_state_full(&desc)
++            .expect("render pipeline")
++            .expect("render state");
++        name_render_pipeline(&render, render_tag);
++
++        {
++            let table = pipeline_names_table().lock();
++            assert!(table.live.contains_key(&compute_tag));
++            assert!(table.live.contains_key(&render_tag));
++            assert!(!table.released.contains_key(&compute_tag));
++            assert!(!table.released.contains_key(&render_tag));
++        }
++        assert!(
++            pipeline_functions(compute_tag)
++                .is_some_and(|s| s.contains("numbered_read"))
++        );
++        assert!(
++            pipeline_functions(render_tag)
++                .is_some_and(|s| s.contains("numbered_vertex") && s.contains("numbered_fragment_read"))
++        );
++
++        drop(compute);
++        drop(render);
++
++        {
++            let table = pipeline_names_table().lock();
++            assert!(!table.live.contains_key(&compute_tag));
++            assert!(!table.live.contains_key(&render_tag));
++            assert!(table.released.contains_key(&compute_tag));
++            assert!(table.released.contains_key(&render_tag));
++        }
++        assert!(
++            pipeline_functions(compute_tag)
++                .is_some_and(|s| s.contains("numbered_read"))
++        );
++        assert!(
++            pipeline_functions(render_tag)
++                .is_some_and(|s| s.contains("numbered_vertex") && s.contains("numbered_fragment_read"))
++        );
++    }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+index 5c23dae454eb5e9ac5d29d70c6f1c2d9ceeabcd4..4982166b530eab24a1c7d3eeda53d4742dd37dd3 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+@@ -264,6 +264,12 @@ impl RtComputePipeline {
+     }
+ }
+ 
++impl Drop for RtComputePipeline {
++    fn drop(&mut self) {
++        super::fault::release_pipeline_name(self.rt.tag());
++    }
++}
++
+ #[cfg(test)]
+ impl RtComputePipeline {
+     /// The bytes of the libraries the state keeps whole of its own, past rt's state (test builds
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index caab381f7f80fd11476d9771b85cb6b9a99ed71c..1a9adeaf29dcf2965043d3a0be1c9d27a4cd9d4f 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -303,6 +303,12 @@ impl RtRenderPipeline {
+     }
+ }
+ 
++impl Drop for RtRenderPipeline {
++    fn drop(&mut self) {
++        super::fault::release_pipeline_name(self.rt.tag());
++    }
++}
++
+ /// A mask of buffer slots of each stage of a render encoder but the tile stage, bit `i` slot `i`.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub(super) struct StageMasks {

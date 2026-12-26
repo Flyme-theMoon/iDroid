@@ -1,0 +1,405 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:47:49 +0800
+Subject: [PATCH] rt_platform: attribute Copied scans by cause
+
+Count scoped and full scans at submission, completion and immediate Managed syncs without changing which ranges are synchronized.
+
+Upstream-Status: Pending
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ .../src/rt_platform/copied.rs                 | 245 ++++++++++++++++--
+ 1 file changed, 230 insertions(+), 15 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 966fc7cb4e5dcce10f24ac4d818a581c7320fc21..42201b704293e8f72b841da7d6481777c16b3950 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -414,6 +414,39 @@ pub const DECLARATIONS_CODE: &str = "rt-copied-escaped-declarations";
+ /// [`DECLARATIONS_CODE`]'s count is a sum over.
+ pub const DECLARING_COMMITS_CODE: &str = "rt-copied-escaped-declaring-commits";
+ 
++/// Full-scan fallback scan counts by cause (`0..WHOLE_CAUSES`: escaped, heap, texture-no-span,
++/// range-overflow, drops-whole, other).
++pub const WHOLE_CAUSE_SCAN_CODES: [&str; WHOLE_CAUSES] = [
++    "rt-copied-whole-escaped-scans",
++    "rt-copied-whole-heap-scans",
++    "rt-copied-whole-texture-no-span-scans",
++    "rt-copied-whole-range-overflow-scans",
++    "rt-copied-whole-drops-scans",
++    "rt-copied-whole-other-scans",
++];
++/// Full-scan fallback scanned bytes by cause (same order as [`WHOLE_CAUSE_SCAN_CODES`]).
++pub const WHOLE_CAUSE_BYTE_CODES: [&str; WHOLE_CAUSES] = [
++    "rt-copied-whole-escaped-bytes",
++    "rt-copied-whole-heap-bytes",
++    "rt-copied-whole-texture-no-span-bytes",
++    "rt-copied-whole-range-overflow-bytes",
++    "rt-copied-whole-drops-bytes",
++    "rt-copied-whole-other-bytes",
++];
++/// Scoped (bounded range) scan count.
++pub const SCOPED_SCANS_CODE: &str = "rt-copied-scoped-scans";
++/// Scoped (bounded range) scanned bytes.
++pub const SCOPED_BYTES_CODE: &str = "rt-copied-scoped-bytes";
++
++const WHOLE_CAUSES: usize = 6;
++const WHOLE_ESCAPED: u8 = 1 << 0;
++const WHOLE_HEAP: u8 = 1 << 1;
++const WHOLE_TEXTURE_NO_SPAN: u8 = 1 << 2;
++const WHOLE_RANGE_OVERFLOW: u8 = 1 << 3;
++const WHOLE_DROPS: u8 = 1 << 4;
++#[cfg(test)]
++const WHOLE_OTHER: u8 = 1 << 5;
++
+ /// The counters of the codes the commits and the completions count at each sync, with no lock
+ /// (`crate::answer::Counter`): [`COMMITS_CODES`], [`BYTES_CODES`], [`NS_CODES`],
+ /// [`WHY_COMMITS_CODES`], [`WHY_BYTES_CODES`], [`IN_BYTES_CODE`], [`BACK_BYTES_CODE`],
+@@ -429,6 +462,54 @@ static SYNC_NS: Counter = Counter::new(SYNC_NS_CODE);
+ static MERGE_NS: Counter = Counter::new(MERGE_NS_CODE);
+ static DECLARATIONS: Counter = Counter::new(DECLARATIONS_CODE);
+ static DECLARING_COMMITS: Counter = Counter::new(DECLARING_COMMITS_CODE);
++static WHOLE_SCANS: [Counter; WHOLE_CAUSES] = Counter::each(WHOLE_CAUSE_SCAN_CODES);
++static WHOLE_BYTES: [Counter; WHOLE_CAUSES] = Counter::each(WHOLE_CAUSE_BYTE_CODES);
++static SCOPED_SCANS: Counter = Counter::new(SCOPED_SCANS_CODE);
++static SCOPED_BYTES: Counter = Counter::new(SCOPED_BYTES_CODE);
++
++
++fn count_whole_cause(causes: u8, bytes: u64) {
++    let idx = if causes & WHOLE_ESCAPED != 0 {
++        0
++    } else if causes & WHOLE_HEAP != 0 {
++        1
++    } else if causes & WHOLE_TEXTURE_NO_SPAN != 0 {
++        2
++    } else if causes & WHOLE_RANGE_OVERFLOW != 0 {
++        3
++    } else if causes & WHOLE_DROPS != 0 {
++        4
++    } else {
++        5
++    };
++    WHOLE_SCANS[idx].count();
++    WHOLE_BYTES[idx].count_by(bytes);
++}
++
++fn count_scan(u: &CopyUse, merge_back: bool, scanned: u64) {
++    if scanned == 0 {
++        return;
++    }
++    if u.writes == Ranges::All || (!merge_back && u.reads == Ranges::All) {
++        let reads = if merge_back { 0 } else { u.whole_read_causes };
++        count_whole_cause(reads | u.whole_write_causes, scanned);
++    } else {
++        count_scoped(&u.copied, scanned);
++    }
++}
++
++/// Account for an explicit byte range, including immediate Managed didModifyRange syncs.
++fn count_scoped(copied: &Copied, scanned: u64) {
++    if scanned == 0 {
++        return;
++    }
++    if copied.kind == Kind::Drops && scanned == copied.len.to_u64() {
++        count_whole_cause(WHOLE_DROPS, scanned);
++    } else {
++        SCOPED_SCANS.count();
++        SCOPED_BYTES.count_by(scanned);
++    }
++}
+ 
+ /// The bytes a sync compares at a time.
+ pub(super) const CHUNK: usize = 4096;
+@@ -923,6 +1004,10 @@ pub(super) struct CopyUse {
+     named: Vec<Arc<Pending>>,
+     /// Whether [`take_named`] added explicit `didModifyRange` chunks for this commit.
+     had_named: bool,
++    /// Bitmask of causes that widened `reads` to [`Ranges::All`].
++    whole_read_causes: u8,
++    /// Bitmask of causes that widened `writes` to [`Ranges::All`].
++    whole_write_causes: u8,
+ }
+ 
+ impl CopyUse {
+@@ -957,34 +1042,40 @@ impl Ranges {
+     /// Add the chunks reached by a nonempty, clamped byte range. Rounding each interval here
+     /// gives the same set of chunks as rounding after union, without charging a padded row for
+     /// another slot when it shares a chunk with the previous row or starts on the next chunk.
+-    fn add(&mut self, bytes: Range<usize>) {
+-        self.add_chunks(bytes.start / CHUNK..bytes.end.div_ceil(CHUNK));
++    /// Returns `true` if adding this range overflowed [`MAX_RANGES`] into [`Self::All`].
++    fn add(&mut self, bytes: Range<usize>) -> bool {
++        self.add_chunks(bytes.start / CHUNK..bytes.end.div_ceil(CHUNK))
+     }
+ 
+     /// Already rounded by the buffer whose pending ranges a commit takes or returns.
+-    fn add_chunks(&mut self, chunks: Range<usize>) {
+-        let Self::Known(ranges) = self else { return };
++    /// Returns `true` if adding this range overflowed [`MAX_RANGES`] into [`Self::All`].
++    fn add_chunks(&mut self, chunks: Range<usize>) -> bool {
++        let Self::Known(ranges) = self else {
++            return false;
++        };
+         // Rows arrive in order. Extending the last run needs no search or allocation.
+         if let Some(last) = ranges.last_mut()
+             && last.start <= chunks.start
+             && chunks.start <= last.end
+         {
+             last.end = last.end.max(chunks.end);
+-            return;
++            return false;
+         }
+         let first = ranges.partition_point(|range| range.end < chunks.start);
+         let count = ranges[first..].partition_point(|range| range.start <= chunks.end);
+         if count == 0 {
+             if ranges.len() == MAX_RANGES {
+                 *self = Self::All;
++                return true;
+             } else {
+                 ranges.insert(first, chunks);
+             }
+-            return;
++            return false;
+         }
+         let last = first + count - 1;
+         ranges[first] = chunks.start.min(ranges[first].start)..chunks.end.max(ranges[last].end);
+         ranges.drain(first + 1..last + 1);
++        false
+     }
+ 
+     /// The union of two sets of chunks. A chunk reached by both is visited only once.
+@@ -1176,14 +1267,21 @@ pub struct Used(Arc<Mutex<Vec<CopyUse>>>);
+ impl Used {
+     /// The command buffer uses `copied`, where it is a copy (an object over none holds `None`), in
+     /// a use that can write it where `writes`.
++    #[cfg(test)]
+     pub(super) fn add(&self, copied: Option<&Arc<Copied>>, writes: bool) {
+         let Some(copied) = copied else {
+             return;
+         };
++        self.add_with_cause(copied, writes, WHOLE_OTHER);
++    }
++
++    fn add_with_cause(&self, copied: &Arc<Copied>, writes: bool, cause: u8) {
+         self.note(copied, |u| {
+             u.reads = Ranges::All;
++            u.whole_read_causes |= cause;
+             if writes {
+                 u.writes = Ranges::All;
++                u.whole_write_causes |= cause;
+             }
+         });
+     }
+@@ -1202,9 +1300,14 @@ impl Used {
+                     writes_live: true,
+                     named: Vec::new(),
+                     had_named: false,
++                    whole_read_causes: 0,
++                    whole_write_causes: 0,
+                 };
+                 note(&mut use_);
+-                if !use_.reads.is_empty() || !use_.writes.is_empty() || !use_.named.is_empty() {
++                if !use_.reads.is_empty()
++                    || !use_.writes.is_empty()
++                    || !use_.named.is_empty()
++                {
+                     used.push(use_);
+                 }
+             }
+@@ -1254,7 +1357,11 @@ impl Used {
+         ranges: impl IntoIterator<Item = Range<u64>>,
+     ) {
+         self.note(copied, |u| {
+-            let used = if writes { &mut u.writes } else { &mut u.reads };
++            let (used, causes) = if writes {
++                (&mut u.writes, &mut u.whole_write_causes)
++            } else {
++                (&mut u.reads, &mut u.whole_read_causes)
++            };
+             for bytes in ranges {
+                 if *used == Ranges::All {
+                     break;
+@@ -1266,8 +1373,8 @@ impl Used {
+                         .to_usize()
+                 };
+                 let bytes = at(bytes.start)..at(bytes.end);
+-                if !bytes.is_empty() {
+-                    used.add(bytes);
++                if !bytes.is_empty() && used.add(bytes) {
++                    *causes |= WHOLE_RANGE_OVERFLOW;
+                 }
+             }
+         });
+@@ -1280,7 +1387,7 @@ impl Used {
+             Some((offset, range)) => {
+                 self.add_ranges(copied, writes, offset, std::iter::once(range));
+             }
+-            None => self.add(Some(copied), writes),
++            None => self.add_with_cause(copied, writes, WHOLE_TEXTURE_NO_SPAN),
+         }
+     }
+ 
+@@ -1367,9 +1474,11 @@ impl Used {
+     }
+ 
+     /// The command buffer uses `heap`, whose resources its work can write: its copy, where it lies
+-    /// over one.
++    /// over one. Preserve the full read and write ranges for heap declarations.
+     pub(super) fn heap(&self, heap: &RtHeap) {
+-        self.add(heap.copied(), true);
++        if let Some(copied) = heap.copied() {
++            self.add_with_cause(copied, true, WHOLE_HEAP);
++        }
+     }
+ 
+     /// The command buffer declares `resource` for `usage` (`useResource:usage:`): its byte span
+@@ -1397,7 +1506,7 @@ impl Used {
+         for item in escapes.copies() {
+             match item.downcast::<Copied>() {
+                 Ok(copied) => {
+-                    self.add(Some(&copied), writes);
++                    self.add_with_cause(&copied, writes, WHOLE_ESCAPED);
+                     out.copies.push(copied);
+                 }
+                 Err(item) => {
+@@ -1609,6 +1718,7 @@ fn sync_in_part(copies: &[CopyUse], commit: bool, part_synced: Option<&PartSynce
+                 .copy_in_use(u.reads.chunks(&u.writes, u.copied.len), writes)
+         };
+         tally.note(&u.copied, copied_in, (&clock, at));
++        count_scan(u, false, copied_in.1);
+     }
+     tally.count(commit);
+     synced(&IN_BYTES, tally.written, &clock, began);
+@@ -1680,6 +1790,7 @@ pub(super) fn modified(copied: &Copied, offset: u64, bytes: Range<u64>) {
+     let mut tally = Tally::default();
+     let copied_in = copied.copy_in(named.chunks(&Ranges::EMPTY, copied.len));
+     tally.note(copied, copied_in, (&clock, began));
++    count_scoped(copied, copied_in.1);
+     tally.count(false);
+     synced(&IN_BYTES, tally.written, &clock, began);
+ }
+@@ -1785,7 +1896,9 @@ pub(super) fn take_named(copies: &mut [CopyUse]) -> Taken {
+                 continue;
+             }
+             for run in list {
+-                u.reads.add_chunks(run.clone());
++                if u.reads.add_chunks(run.clone()) {
++                    u.whole_read_causes |= WHOLE_RANGE_OVERFLOW;
++                }
+             }
+             u.had_named = true;
+             taken.push((pending, ranges));
+@@ -1843,6 +1956,9 @@ fn merge_back(copies: &[CopyUse], reset: bool) {
+             Kind::Unchanging { .. } => (u.copied.copy_whole(), u.copied.len.to_u64()),
+         };
+         tally.note(&u.copied, bytes, (&clock, at));
++        if u.copied.kind == Kind::Merges {
++            count_scan(u, true, bytes.1);
++        }
+     }
+     tally.count(false);
+     let (merged, _, ns) = tally.kinds[kind_at(Kind::Merges)];
+@@ -4279,4 +4395,103 @@ mod tests {
+         assert_eq!(pages[WORDS].to_ne_bytes()[0], 0x7e);
+         Ok(())
+     }
++
++    #[test]
++    fn managed_modified_counts_compared_chunks_once() -> Result<(), &'static str> {
++        let mut pages = chunks(3);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
++        // SAFETY: the three chunks remain live until the copy drops.
++        let copied = unsafe { copy_of(home, 3 * CHUNK, Kind::Merges) }.ok_or("copy")?;
++        let before = [SCOPED_SCANS_CODE, SCOPED_BYTES_CODE, BYTES_CODES[0]].map(counted);
++        modified(&copied, CHUNK.to_u64(), 1..2);
++        modified(&copied, 0, 0..0);
++        let after = [SCOPED_SCANS_CODE, SCOPED_BYTES_CODE, BYTES_CODES[0]].map(counted);
++        assert_eq!(after[0] - before[0], 1);
++        assert_eq!(after[1] - before[1], CHUNK.to_u64());
++        assert_eq!(after[2] - before[2], CHUNK.to_u64());
++        Ok(())
++    }
++
++    /// Full-scan fallback causes (escaped, heap, texture-no-span, range-overflow) and scoped scans
++    /// are each counted separately with exact scanned byte totals.
++    #[test]
++    fn whole_scan_fallback_causes_are_attributed_separately_from_scoped()
++    -> Result<(), &'static str> {
++        let len = (2 * MAX_RANGES + 4) * CHUNK;
++        let mut pages = chunks(len / CHUNK);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
++        // SAFETY: `pages` outlives `copied`.
++        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?);
++        let count_of = |code: &str| {
++            crate::answer::degradation_counts()
++                .into_iter()
++                .find(|(c, _)| c == code)
++                .map_or(0, |(_, n)| n)
++        };
++
++        // Scoped 1-chunk read.
++        let scoped_before = (count_of(SCOPED_SCANS_CODE), count_of(SCOPED_BYTES_CODE));
++        let used = Used::default();
++        used.add_ranges(&copied, false, 0, std::iter::once(0..CHUNK.to_u64()));
++        copy_in(&used.take());
++        assert_eq!(count_of(SCOPED_SCANS_CODE) - scoped_before.0, 1);
++        assert_eq!(
++            count_of(SCOPED_BYTES_CODE) - scoped_before.1,
++            CHUNK.to_u64()
++        );
++
++        // Escaped whole scan.
++        let esc_before = (
++            count_of(WHOLE_CAUSE_SCAN_CODES[0]),
++            count_of(WHOLE_CAUSE_BYTE_CODES[0]),
++        );
++        let escapes = crate::core::platform::command::EscapedCopies::default();
++        let any: crate::core::platform::command::EscapedCopy = copied.clone();
++        escapes.add(&any);
++        let used = Used::default();
++        let _ = used.escaped(&escapes, false);
++        copy_in(&used.take());
++        assert_eq!(count_of(WHOLE_CAUSE_SCAN_CODES[0]) - esc_before.0, 1);
++        assert_eq!(
++            count_of(WHOLE_CAUSE_BYTE_CODES[0]) - esc_before.1,
++            len.to_u64()
++        );
++
++        // Texture-no-span whole scan.
++        let tex_before = (
++            count_of(WHOLE_CAUSE_SCAN_CODES[2]),
++            count_of(WHOLE_CAUSE_BYTE_CODES[2]),
++        );
++        let used = Used::default();
++        used.add_span(&copied, false, None);
++        copy_in(&used.take());
++        assert_eq!(count_of(WHOLE_CAUSE_SCAN_CODES[2]) - tex_before.0, 1);
++        assert_eq!(
++            count_of(WHOLE_CAUSE_BYTE_CODES[2]) - tex_before.1,
++            len.to_u64()
++        );
++
++        // Range-overflow whole scan (> MAX_RANGES disjoint chunks).
++        let ovf_before = (
++            count_of(WHOLE_CAUSE_SCAN_CODES[3]),
++            count_of(WHOLE_CAUSE_BYTE_CODES[3]),
++        );
++        let used = Used::default();
++        used.add_ranges(
++            &copied,
++            false,
++            0,
++            (0..=MAX_RANGES).map(|i| {
++                let start = (i * 2 * CHUNK).to_u64();
++                start..start + 16
++            }),
++        );
++        copy_in(&used.take());
++        assert_eq!(count_of(WHOLE_CAUSE_SCAN_CODES[3]) - ovf_before.0, 1);
++        assert_eq!(
++            count_of(WHOLE_CAUSE_BYTE_CODES[3]) - ovf_before.1,
++            len.to_u64()
++        );
++        Ok(())
++    }
+ }

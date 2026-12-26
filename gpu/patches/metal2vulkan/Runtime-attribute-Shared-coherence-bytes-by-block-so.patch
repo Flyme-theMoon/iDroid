@@ -1,0 +1,1692 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 00:23:38 +0800
+Subject: [PATCH] Runtime: attribute Shared coherence bytes by block source and
+ pure-declared heap delta
+
+Add CoherenceSource tagging on Block, opt-in Device::set_coherence_breakdown(bool) (off by default for zero overhead), per-source merged flush/invalidate byte counters with cross-source overlap reconciliation, counterfactual pure-declared-heap flush/invalidate delta counters (preserving actual Vulkan maintenance), and breakdown wall-time tracking. Bump RUNTIME_VERSION 2713 -> 2714 and update api_signatures.tsv.
+
+Upstream-Status: Pending
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/blit.rs       |   2 +-
+ crates/metal2vulkan-runtime/src/block.rs      |  10 +
+ crates/metal2vulkan-runtime/src/buffer.rs     |   2 +-
+ crates/metal2vulkan-runtime/src/capture.rs    |   2 +-
+ crates/metal2vulkan-runtime/src/coherence.rs  | 659 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/command.rs    |  65 +-
+ crates/metal2vulkan-runtime/src/counters.rs   | 140 ++++
+ crates/metal2vulkan-runtime/src/device.rs     |  26 +
+ crates/metal2vulkan-runtime/src/lib.rs        |   1 +
+ crates/metal2vulkan-runtime/src/memory.rs     |  18 +-
+ crates/metal2vulkan-runtime/src/staging.rs    |   9 +-
+ crates/metal2vulkan-runtime/src/submit.rs     |  14 +-
+ .../src/tests/coherence.rs                    | 100 +++
+ crates/metal2vulkan-runtime/src/texture.rs    |   2 +-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ crates/metal2vulkan/tests/api_signatures.tsv  |  24 +
+ 16 files changed, 1020 insertions(+), 56 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index aefebda8aa47378a3a66f59f3c05d16de904b0b7..f51c0284b58d17fe55512a83d81275579a12021a 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -1794,7 +1794,7 @@ impl BlitCommandEncoder {
+             building.note_wrote_shared(Some(block.memory.id));
+             if let Some(held) = building.coherence() {
+                 held.wrote(crate::coherence::Range::of_block(
+-                    &block.memory,
++                    &block,
+                     buffer.offset() + start,
+                     length,
+                     held.atom,
+diff --git a/crates/metal2vulkan-runtime/src/block.rs b/crates/metal2vulkan-runtime/src/block.rs
+index 16f84a5123bc573a52e55cbb49ab1358877f0cad..eb2cd190b668e10d98bb25343f7739f8e3887df1 100644
+--- a/crates/metal2vulkan-runtime/src/block.rs
++++ b/crates/metal2vulkan-runtime/src/block.rs
+@@ -96,6 +96,16 @@ impl Block {
+         })
+     }
+ 
++    /// No Metal counterpart: tags this block with `source` for diagnostic Shared cache-maintenance
++    /// attribution ([`CoherenceSource`](crate::CoherenceSource)) when
++    /// [`Device::set_coherence_breakdown`](crate::Device::set_coherence_breakdown) is enabled.
++    /// Does not change Vulkan behavior or cache maintenance.
++    pub fn set_coherence_source(&self, source: crate::coherence::CoherenceSource) {
++        if let Some(block) = self.claim.block() {
++            block.set_coherence_source(source);
++        }
++    }
++
+     /// Whether the block is of `core`'s device.
+     pub(crate) fn is_of(&self, core: &Arc<Core>) -> bool {
+         Weak::as_ptr(&self.claim.core) == Arc::as_ptr(core)
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index f5b4b9c42fe46faafb0db0236c613a47f85dd2de..335d5dd97448d99e9ef4167bf103bacd8117efc3 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -994,7 +994,7 @@ pub(crate) trait BufferObject {
+             return None;
+         }
+         let len = len.min(inner.length.saturating_sub(offset));
+-        crate::coherence::Range::of_block(&inner.block.memory, inner.offset + offset, len, atom)
++        crate::coherence::Range::of_block(&inner.block, inner.offset + offset, len, atom)
+     }
+ 
+     /// Whether shaders reach the buffer in Shared memory, which the host reads.
+diff --git a/crates/metal2vulkan-runtime/src/capture.rs b/crates/metal2vulkan-runtime/src/capture.rs
+index f617d63bfd678e9bf5035e903c1a390bb4d97568..14b41b0d8e1d6ca80b192be0a217b949d5d9b978 100644
+--- a/crates/metal2vulkan-runtime/src/capture.rs
++++ b/crates/metal2vulkan-runtime/src/capture.rs
+@@ -413,7 +413,7 @@ impl CopyIn {
+         (self.modified.iter()).flat_map(move |modified| {
+             (modified.ranges.iter()).filter_map(move |&(start, end)| {
+                 Range::of_block(
+-                    &modified.cpu.memory,
++                    &modified.cpu,
+                     modified.offset + start,
+                     end - start,
+                     atom,
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 6f98fc4dcb19bd860bc67db1eaeb5a30207aa172..91906570a3cce2517a2c889ab6d814fbda60c660 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -71,7 +71,7 @@
+ //! at its return, in `shared_flush_nanos` or `shared_invalidate_nanos`.
+ 
+ use crate::device::{lock, Core};
+-use crate::memory::{Memory, MemoryClass};
++use crate::memory::MemoryClass;
+ use crate::times::host_time;
+ use ash::vk;
+ use std::sync::{Arc, Mutex, Weak};
+@@ -79,39 +79,74 @@ use std::sync::{Arc, Mutex, Weak};
+ /// The most ranges a call names from an array on the stack; a call naming more collects them.
+ const ON_STACK: usize = 8;
+ 
++/// Number of [`CoherenceSource`] variants.
++pub(crate) const SOURCES: usize = 5;
++
++/// No Metal counterpart: diagnostic source category of a Shared memory allocation for cache
++/// maintenance breakdown ([`Device::set_coherence_breakdown`](crate::Device::set_coherence_breakdown)).
++///
++/// Tagging a block with [`Block::set_coherence_source`](crate::Block::set_coherence_source) affects
++/// only breakdown metrics; Vulkan flush and invalidate ranges remain unchanged.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++#[repr(u8)]
++pub enum CoherenceSource {
++    /// Ordinary Shared buffers, Managed copy-ins, or untagged blocks.
++    #[default]
++    Other = 0,
++    /// Host-page copy-fallback blocks (`Copied` in `reims-vgpu`).
++    Copied = 1,
++    /// Runtime-allocated Shared heaps (`MTLHeap`).
++    Heap = 2,
++    /// Consumer-allocated Shared staging buffers (e.g. staged IOSurface upload/download pieces).
++    SurfaceStaging = 3,
++    /// The runtime's own staging regions (`replace_region` / `get_bytes`).
++    RuntimeStaging = 4,
++}
++
++impl CoherenceSource {
++    /// Decodes a stored `u8` tag, defaulting unknown values to [`Self::Other`].
++    pub(crate) fn from_u8(raw: u8) -> Self {
++        match raw {
++            1 => Self::Copied,
++            2 => Self::Heap,
++            3 => Self::SurfaceStaging,
++            4 => Self::RuntimeStaging,
++            _ => Self::Other,
++        }
++    }
++
++    /// Array index in per-source metric tables (`0..SOURCES`).
++    pub(crate) fn index(self) -> usize {
++        self as usize
++    }
++}
++
+ /// A range of mapped memory: its allocation, and its first and end bytes there, each a multiple
+ /// of the device's `nonCoherentAtomSize` or the allocation's end.
+ #[derive(Clone, Copy, Debug)]
+-#[cfg_attr(
+-    not(feature = "coherence-trace"),
+-    derive(PartialEq, Eq, PartialOrd, Ord)
+-)]
+ pub(crate) struct Range {
+     memory: vk::DeviceMemory,
+     start: u64,
+     end: u64,
++    source: CoherenceSource,
+     #[cfg(feature = "coherence-trace")]
+     trace: [u64; 3], // original range count, original bytes, atom-aligned bytes
+ }
+ 
+-#[cfg(feature = "coherence-trace")]
+ impl PartialEq for Range {
+     fn eq(&self, other: &Self) -> bool {
+         self.cmp(other).is_eq()
+     }
+ }
+ 
+-#[cfg(feature = "coherence-trace")]
+ impl Eq for Range {}
+ 
+-#[cfg(feature = "coherence-trace")]
+ impl PartialOrd for Range {
+     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+         Some(self.cmp(other))
+     }
+ }
+ 
+-#[cfg(feature = "coherence-trace")]
+ impl Ord for Range {
+     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+         (self.memory, self.start, self.end).cmp(&(other.memory, other.start, other.end))
+@@ -121,12 +156,25 @@ impl Ord for Range {
+ impl Range {
+     /// The `len` bytes at `offset` of `memory`, widened to whole atoms of `atom` bytes and cut at
+     /// `limit`, a multiple of `atom` or the allocation's end; `None` for no bytes.
++    #[cfg(all(test, feature = "coherence-trace"))]
+     pub(crate) fn widened(
+         memory: vk::DeviceMemory,
+         offset: u64,
+         len: u64,
+         limit: u64,
+         atom: u64,
++    ) -> Option<Range> {
++        Self::widened_with_source(memory, offset, len, limit, atom, CoherenceSource::Other)
++    }
++
++    /// [`Self::widened`] tagged with `source` for diagnostic coherence breakdown.
++    pub(crate) fn widened_with_source(
++        memory: vk::DeviceMemory,
++        offset: u64,
++        len: u64,
++        limit: u64,
++        atom: u64,
++        source: CoherenceSource,
+     ) -> Option<Range> {
+         if len == 0 {
+             return None;
+@@ -135,6 +183,7 @@ impl Range {
+             memory,
+             start: offset - offset % atom,
+             end: (offset + len).next_multiple_of(atom).min(limit),
++            source,
+             #[cfg(feature = "coherence-trace")]
+             trace: [
+                 1,
+@@ -147,7 +196,13 @@ impl Range {
+     /// Of a block's memory, the `len` bytes at `offset` in the block: where the block is Shared
+     /// memory of the pool or a non-coherent host-pointer import mapped for coherence, which the
+     /// runtime maps whole; `None` for a Private block, a coherent import, an export, or no bytes.
+-    pub(crate) fn of_block(memory: &Memory, offset: u64, len: u64, atom: u64) -> Option<Range> {
++    pub(crate) fn of_block(
++        block: &crate::memory::Block,
++        offset: u64,
++        len: u64,
++        atom: u64,
++    ) -> Option<Range> {
++        let memory = &block.memory;
+         let needs_coherence = match memory.own {
+             None => true,
+             Some(crate::memory::Own::Import {
+@@ -160,12 +215,13 @@ impl Range {
+         }
+         let base = memory.base();
+         let len = len.min(memory.len.saturating_sub(offset));
+-        Range::widened(
++        Range::widened_with_source(
+             memory.device_memory(),
+             base + offset,
+             len,
+             base + memory.len,
+             atom,
++            block.coherence_source(),
+         )
+     }
+ 
+@@ -195,6 +251,22 @@ pub(crate) fn merge(ranges: &mut Vec<Range>) {
+     });
+ }
+ 
++/// Like [`merge`], but merges only pairs that also share the same [`CoherenceSource`], so early
++/// compaction during recording preserves per-source attribution until [`Ranges::of`].
++pub(crate) fn merge_by_source(ranges: &mut Vec<Range>) {
++    ranges.sort_unstable_by_key(|r| (r.source as u8, r.memory, r.start, r.end));
++    ranges.dedup_by(|next, last| {
++        let meets =
++            last.source == next.source && last.memory == next.memory && next.start <= last.end;
++        if meets {
++            last.end = last.end.max(next.end);
++            #[cfg(feature = "coherence-trace")]
++            add_trace(&mut last.trace, next.trace);
++        }
++        meets
++    });
++}
++
+ /// The Shared memory a recording's commands may write, as they name it: a range named again
+ /// right after itself is held once, and the ranges are merged each time their count reaches a
+ /// power of two from 64, so a recording that names a few ranges over and over holds each about
+@@ -202,24 +274,46 @@ pub(crate) fn merge(ranges: &mut Vec<Range>) {
+ #[derive(Default)]
+ pub(crate) struct Writes {
+     ranges: Vec<Range>,
++    /// When coherence breakdown is active, early compaction merges only same-source ranges so
++    /// adjacent blocks of different sources inside one `VkDeviceMemory` keep their attribution.
++    preserve_sources: bool,
+ }
+ 
+ impl Writes {
++    fn new(preserve_sources: bool) -> Self {
++        Self {
++            ranges: Vec::new(),
++            preserve_sources,
++        }
++    }
++
+     /// A command may write `range`; nothing for `None`.
+-    fn add(&mut self, range: Option<Range>) {
++    /// Returns diagnostic wall nanoseconds spent when source-preserving compaction ran.
++    fn add(&mut self, range: Option<Range>) -> u64 {
+         let Some(range) = range else {
+-            return;
++            return 0;
+         };
+-        if self.ranges.last() == Some(&range) {
++        let same_tail = self.ranges.last().is_some_and(|last| {
++            last == &range && (!self.preserve_sources || last.source == range.source)
++        });
++        if same_tail {
+             #[cfg(feature = "coherence-trace")]
+             add_trace(&mut self.ranges.last_mut().unwrap().trace, range.trace);
+-            return;
++            return 0;
+         }
++        let mut extra_nanos = 0;
+         let len = self.ranges.len();
+         if len >= 64 && len.is_power_of_two() {
+-            merge(&mut self.ranges);
++            if self.preserve_sources {
++                let began = host_time();
++                merge_by_source(&mut self.ranges);
++                extra_nanos = host_time().saturating_sub(began);
++            } else {
++                merge(&mut self.ranges);
++            }
+         }
+         self.ranges.push(range);
++        extra_nanos
+     }
+ }
+ 
+@@ -229,10 +323,21 @@ impl Writes {
+ pub(crate) struct Recorded {
+     /// The device's `nonCoherentAtomSize`, which its ranges widen to.
+     pub(crate) atom: u64,
++    /// Whether diagnostic coherence breakdown was enabled when recording started.
++    pub(crate) breakdown: bool,
+     /// What its commands may write, as they name it.
+     pub(crate) writes: Writes,
+-    /// The heaps' blocks it declares with `use_heap`, each once.
++    /// The heaps' blocks it declares with `use_heap`, each once (subject to
++    /// `keep_declared_shared_heap_coherence` for actual maintenance).
+     pub(crate) heaps: Vec<crate::memory::BlockId>,
++    /// All heaps' blocks passed to `declare_heap`, regardless of driver workarounds, for
++    /// counterfactual pure-declared-heap accounting when breakdown is enabled.
++    pub(crate) declared_heaps: Vec<crate::memory::BlockId>,
++    /// Blocks kept directly via `keep_block` outside `declare_heap`: a block in both
++    /// `declared_heaps` and `direct_blocks` is not purely declared.
++    pub(crate) direct_blocks: Vec<crate::memory::BlockId>,
++    /// Wall nanoseconds spent on diagnostic breakdown bookkeeping during recording.
++    pub(crate) breakdown_nanos: u64,
+     /// What its commands reach, as its commit found it: each submission that carries a segment of
+     /// it flushes it all first, and its retirement settles what they may write. `None` before its
+     /// commit and where it reaches none.
+@@ -242,7 +347,10 @@ pub(crate) struct Recorded {
+ impl Recorded {
+     /// A command may write `range`; nothing for `None`.
+     pub(crate) fn wrote(&mut self, range: Option<Range>) {
+-        self.writes.add(range);
++        let extra = self.writes.add(range);
++        if extra > 0 {
++            self.breakdown_nanos = self.breakdown_nanos.saturating_add(extra);
++        }
+     }
+ 
+     /// The command buffer declares the heap whose memory is block `heap`.
+@@ -251,6 +359,52 @@ impl Recorded {
+             self.heaps.push(heap);
+         }
+     }
++
++    /// Notes that block `heap` was passed to `declare_heap` (even under driver workarounds).
++    pub(crate) fn declared_heap(&mut self, heap: crate::memory::BlockId) {
++        if !self.breakdown {
++            return;
++        }
++        let began = host_time();
++        if !self.declared_heaps.contains(&heap) {
++            self.declared_heaps.push(heap);
++        }
++        self.breakdown_nanos = self
++            .breakdown_nanos
++            .saturating_add(host_time().saturating_sub(began));
++    }
++
++    /// Notes that block `block` was kept directly outside `declare_heap`.
++    pub(crate) fn direct_block(&mut self, block: crate::memory::BlockId) {
++        if !self.breakdown {
++            return;
++        }
++        let began = host_time();
++        if !self.direct_blocks.contains(&block) {
++            self.direct_blocks.push(block);
++        }
++        self.breakdown_nanos = self
++            .breakdown_nanos
++            .saturating_add(host_time().saturating_sub(began));
++    }
++}
++
++/// Optional per-source and counterfactual ranges held on [`Ranges`] when
++/// [`Device::set_coherence_breakdown`](crate::Device::set_coherence_breakdown) is enabled.
++#[derive(Debug, Default, PartialEq, Eq)]
++pub(crate) struct BreakdownRanges {
++    pub(crate) reached_by_source: [Vec<Range>; SOURCES],
++    pub(crate) written_by_source: [Vec<Range>; SOURCES],
++    pub(crate) without_pure_declared_reached: Vec<Range>,
++    pub(crate) without_pure_declared_written: Vec<Range>,
++}
++
++/// Accounting delta for one flush or invalidate call when coherence breakdown is enabled.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct BreakdownDelta {
++    pub(crate) by_source: [u64; SOURCES],
++    pub(crate) overlap: u64,
++    pub(crate) pure_declared_delta: u64,
+ }
+ 
+ /// What a committed command buffer's commands reach of Shared memory, merged: every range, which
+@@ -260,6 +414,7 @@ impl Recorded {
+ pub(crate) struct Ranges {
+     pub(crate) reached: Vec<Range>,
+     pub(crate) written: Vec<Range>,
++    pub(crate) breakdown: Option<Box<BreakdownRanges>>,
+ }
+ 
+ impl Ranges {
+@@ -271,6 +426,11 @@ impl Ranges {
+     /// reached where one may read so (`reads_unbound`), and left out where none does either. Where
+     /// a command may write so, every texture over a Shared buffer in an image of its own it keeps
+     /// counts as written too. `None` where it reaches no Shared memory.
++    ///
++    /// When `collect_breakdown` is true, also computes per-source merged ranges and counterfactual
++    /// merged ranges treating pure-declared Shared heaps under the non-workaround rule, returning
++    /// the wall nanoseconds spent on that extra accounting. Actual `reached`/`written` are
++    /// unchanged.
+     pub(crate) fn of(
+         kept: &crate::kept::ByKind,
+         blocks: &[Arc<crate::memory::Block>],
+@@ -278,7 +438,8 @@ impl Ranges {
+         recorded: &Recorded,
+         reads_unbound: bool,
+         writes_unbound: bool,
+-    ) -> Option<Ranges> {
++        collect_breakdown: bool,
++    ) -> (Option<Ranges>, u64) {
+         use crate::buffer::BufferObject;
+         use crate::texture::TextureObject;
+         let atom = recorded.atom;
+@@ -288,7 +449,7 @@ impl Ranges {
+             .collect();
+         for block in blocks {
+             let declared = recorded.heaps.contains(&block.memory.id);
+-            let range = || Range::of_block(&block.memory, 0, block.memory.len, atom);
++            let range = || Range::of_block(block, 0, block.memory.len, atom);
+             if !declared || writes_unbound {
+                 written.extend(range());
+             } else if reads_unbound {
+@@ -296,7 +457,7 @@ impl Ranges {
+             }
+         }
+         let read_heaps = (read_blocks.iter())
+-            .filter_map(|block| Range::of_block(&block.memory, 0, block.memory.len, atom));
++            .filter_map(|block| Range::of_block(block, 0, block.memory.len, atom));
+         reached.extend(read_heaps);
+         for texture in kept.textures.iter() {
+             let range = texture.shared_range(atom);
+@@ -307,11 +468,78 @@ impl Ranges {
+         }
+         reached.extend_from_slice(&written);
+         if reached.is_empty() {
+-            return None;
++            return (None, 0);
+         }
++
++        let (breakdown, breakdown_nanos) = if collect_breakdown {
++            let began = host_time();
++            let mut reached_by_source: [Vec<Range>; SOURCES] = std::array::from_fn(|_| Vec::new());
++            let mut written_by_source: [Vec<Range>; SOURCES] = std::array::from_fn(|_| Vec::new());
++            for &r in &written {
++                written_by_source[r.source.index()].push(r);
++            }
++            for &r in &reached {
++                reached_by_source[r.source.index()].push(r);
++            }
++            for s in 0..SOURCES {
++                merge(&mut reached_by_source[s]);
++                merge(&mut written_by_source[s]);
++            }
++            let mut cf_written = recorded.writes.ranges.clone();
++            let mut cf_reached: Vec<Range> = (kept.buffers.iter())
++                .filter_map(|buffer| buffer.shared_range(atom))
++                .collect();
++            for block in blocks {
++                let id = block.memory.id;
++                let pure_declared =
++                    recorded.declared_heaps.contains(&id) && !recorded.direct_blocks.contains(&id);
++                let declared = recorded.heaps.contains(&id) || pure_declared;
++                let range = || Range::of_block(block, 0, block.memory.len, atom);
++                if !declared || writes_unbound {
++                    cf_written.extend(range());
++                } else if reads_unbound {
++                    cf_reached.extend(range());
++                }
++            }
++            cf_reached.extend(
++                read_blocks
++                    .iter()
++                    .filter_map(|block| Range::of_block(block, 0, block.memory.len, atom)),
++            );
++            for texture in kept.textures.iter() {
++                let range = texture.shared_range(atom);
++                if writes_unbound && texture.copied_shared() {
++                    cf_written.extend(range);
++                }
++                cf_reached.extend(range);
++            }
++            cf_reached.extend_from_slice(&cf_written);
++            merge(&mut cf_reached);
++            merge(&mut cf_written);
++            let elapsed = host_time().saturating_sub(began);
++            (
++                Some(Box::new(BreakdownRanges {
++                    reached_by_source,
++                    written_by_source,
++                    without_pure_declared_reached: cf_reached,
++                    without_pure_declared_written: cf_written,
++                })),
++                elapsed,
++            )
++        } else {
++            (None, 0)
++        };
++
+         merge(&mut reached);
+         merge(&mut written);
+-        Some(Ranges { reached, written })
++        (
++            Some(Ranges {
++                reached,
++                written,
++                breakdown,
++            }),
++            breakdown_nanos,
++        )
+     }
+ }
+ 
+@@ -344,11 +572,15 @@ impl Coherence {
+     /// What a command buffer holds of Shared memory as its recording starts, nothing written yet:
+     /// boxed, so a command buffer of a device whose Shared type is host-coherent holds one `None`
+     /// pointer in its place.
+-    pub(crate) fn recording(&self) -> Box<Recorded> {
++    pub(crate) fn recording(&self, breakdown: bool) -> Box<Recorded> {
+         Box::new(Recorded {
+             atom: self.atom,
+-            writes: Writes::default(),
++            breakdown,
++            writes: Writes::new(breakdown),
+             heaps: Vec::new(),
++            declared_heaps: Vec::new(),
++            direct_blocks: Vec::new(),
++            breakdown_nanos: 0,
+             reach: None,
+         })
+     }
+@@ -382,17 +614,153 @@ impl Coherence {
+     pub(crate) fn signal_seen(&self, core: &Core) {
+         let mut flight = lock(&self.flight);
+         flight.retain(|held| held.strong_count() > 0);
++        if !core.coherence_breakdown() {
++            let mut ranges = Vec::new();
++            for held in flight.iter().filter_map(Weak::upgrade) {
++                ranges.extend_from_slice(&held.written);
++            }
++            merge(&mut ranges);
++            self.settle_inner(core, Point::EventSeen, &ranges, false);
++            return;
++        }
++        let began_collect = host_time();
++        let held_list: Vec<Arc<Ranges>> = flight.iter().filter_map(Weak::upgrade).collect();
++        let collect_ns = host_time().saturating_sub(began_collect);
+         let mut ranges = Vec::new();
+-        for held in flight.iter().filter_map(Weak::upgrade) {
++        for held in &held_list {
+             ranges.extend_from_slice(&held.written);
+         }
+         merge(&mut ranges);
+-        self.settle(core, Point::EventSeen, &ranges);
++        if ranges.is_empty() {
++            self.settle_inner(core, Point::EventSeen, &ranges, false);
++            core.counters.coherence_breakdown_nanos(collect_ns);
++            return;
++        }
++        self.settle_inner(core, Point::EventSeen, &ranges, false);
++        let began = host_time();
++        let actual = bytes(&ranges);
++        let mut per_source: [Vec<Range>; SOURCES] = std::array::from_fn(|_| Vec::new());
++        let mut cf = Vec::new();
++        for held in &held_list {
++            if let Some(bd) = &held.breakdown {
++                for s in 0..SOURCES {
++                    per_source[s].extend_from_slice(&bd.written_by_source[s]);
++                }
++                cf.extend_from_slice(&bd.without_pure_declared_written);
++            } else {
++                for &r in &held.written {
++                    per_source[r.source.index()].push(r);
++                }
++                cf.extend_from_slice(&held.written);
++            }
++        }
++        let delta = build_delta(actual, &mut per_source, &mut cf);
++        let elapsed = collect_ns.saturating_add(host_time().saturating_sub(began));
++        core.counters.coherence_breakdown_settle(delta, elapsed);
++    }
++
++    /// Flushes `copied` and `reached` before a submission (`Point::Reach`), recording per-source
++    /// and pure-declared-heap deltas when [`Core::coherence_breakdown`] is enabled.
++    pub(crate) fn flush_reach(&self, core: &Core, copied: Vec<Range>, reached: &[Arc<Ranges>]) {
++        let bd_on = core.coherence_breakdown();
++        match (copied.is_empty(), reached) {
++            (true, [one]) => {
++                self.flush_inner(core, Point::Reach, &one.reached, false);
++                if bd_on && !one.reached.is_empty() {
++                    let began = host_time();
++                    let actual = bytes(&one.reached);
++                    let delta = if let Some(bd) = &one.breakdown {
++                        let by_source = std::array::from_fn(|s| bytes(&bd.reached_by_source[s]));
++                        let sum: u64 = by_source.iter().sum();
++                        BreakdownDelta {
++                            by_source,
++                            overlap: sum.saturating_sub(actual),
++                            pure_declared_delta: actual
++                                .saturating_sub(bytes(&bd.without_pure_declared_reached)),
++                        }
++                    } else {
++                        direct_delta(&one.reached)
++                    };
++                    let elapsed = host_time().saturating_sub(began);
++                    core.counters.coherence_breakdown_flush(delta, elapsed);
++                }
++            }
++            _ => {
++                let (copied_for_bd, clone_ns) = if bd_on {
++                    let began = host_time();
++                    let cloned = copied.clone();
++                    (Some(cloned), host_time().saturating_sub(began))
++                } else {
++                    (None, 0)
++                };
++                let mut flushed = copied;
++                flushed.extend(reached.iter().flat_map(|r| r.reached.iter().copied()));
++                merge(&mut flushed);
++                self.flush_inner(core, Point::Reach, &flushed, false);
++                if let Some(mut cf) = copied_for_bd {
++                    if flushed.is_empty() {
++                        core.counters.coherence_breakdown_nanos(clone_ns);
++                    } else {
++                        let began = host_time();
++                        let actual = bytes(&flushed);
++                        let mut per_source: [Vec<Range>; SOURCES] =
++                            std::array::from_fn(|_| Vec::new());
++                        for &r in &cf {
++                            per_source[r.source.index()].push(r);
++                        }
++                        for r in reached {
++                            if let Some(bd) = &r.breakdown {
++                                for s in 0..SOURCES {
++                                    per_source[s].extend_from_slice(&bd.reached_by_source[s]);
++                                }
++                                cf.extend_from_slice(&bd.without_pure_declared_reached);
++                            } else {
++                                for &range in &r.reached {
++                                    per_source[range.source.index()].push(range);
++                                }
++                                cf.extend_from_slice(&r.reached);
++                            }
++                        }
++                        let delta = build_delta(actual, &mut per_source, &mut cf);
++                        let elapsed = clone_ns.saturating_add(host_time().saturating_sub(began));
++                        core.counters.coherence_breakdown_flush(delta, elapsed);
++                    }
++                }
++            }
++        }
++    }
++
++    /// Settles `reach.written` as a command buffer retires (`Point::Retirement`), recording
++    /// per-source and pure-declared-heap deltas when [`Core::coherence_breakdown`] is enabled.
++    pub(crate) fn settle_retirement(&self, core: &Core, reach: &Ranges) {
++        self.settle_inner(core, Point::Retirement, &reach.written, false);
++        if core.coherence_breakdown() && !reach.written.is_empty() {
++            let began = host_time();
++            let actual = bytes(&reach.written);
++            let delta = if let Some(bd) = &reach.breakdown {
++                let by_source = std::array::from_fn(|s| bytes(&bd.written_by_source[s]));
++                let sum: u64 = by_source.iter().sum();
++                BreakdownDelta {
++                    by_source,
++                    overlap: sum.saturating_sub(actual),
++                    pure_declared_delta: actual
++                        .saturating_sub(bytes(&bd.without_pure_declared_written)),
++                }
++            } else {
++                direct_delta(&reach.written)
++            };
++            let elapsed = host_time().saturating_sub(began);
++            core.counters.coherence_breakdown_settle(delta, elapsed);
++        }
+     }
+ 
+     /// Flushes `ranges` (`vkFlushMappedMemoryRanges`) at `point`, counted and timed; nothing for
+     /// none.
+     pub(crate) fn flush(&self, core: &Core, point: Point, ranges: &[Range]) {
++        self.flush_inner(core, point, ranges, true);
++    }
++
++    fn flush_inner(&self, core: &Core, point: Point, ranges: &[Range], direct_breakdown: bool) {
+         if ranges.is_empty() {
+             return;
+         }
+@@ -406,12 +774,22 @@ impl Coherence {
+         });
+         let call = Call::Flush(point);
+         core.counters.coherence(call, bytes(ranges), nanos, failed);
++        if direct_breakdown && core.coherence_breakdown() {
++            let began = host_time();
++            let delta = direct_delta(ranges);
++            let elapsed = host_time().saturating_sub(began);
++            core.counters.coherence_breakdown_flush(delta, elapsed);
++        }
+     }
+ 
+     /// Flushes `ranges`, then invalidates them (`vkInvalidateMappedMemoryRanges`), at `point`,
+     /// counted and each call timed: the GPU's writes there are visible to the host's reads after
+     /// it, and the host's own writes made before it are kept. Nothing for none.
+     pub(crate) fn settle(&self, core: &Core, point: Point, ranges: &[Range]) {
++        self.settle_inner(core, point, ranges, true);
++    }
++
++    fn settle_inner(&self, core: &Core, point: Point, ranges: &[Range], direct_breakdown: bool) {
+         #[cfg(feature = "coherence-trace")]
+         let trace_id = {
+             use std::sync::atomic::{AtomicU64, Ordering};
+@@ -438,10 +816,16 @@ impl Coherence {
+                     (invalidated, after.saturating_sub(returned)),
+                 ]
+             });
+-        let bytes = bytes(ranges);
++        let total = bytes(ranges);
+         let counters = &core.counters;
+-        counters.coherence(Call::Flush(point), bytes, flush_nanos, flushed);
+-        counters.coherence(Call::Invalidate, bytes, invalidate_nanos, invalidated);
++        counters.coherence(Call::Flush(point), total, flush_nanos, flushed);
++        counters.coherence(Call::Invalidate, total, invalidate_nanos, invalidated);
++        if direct_breakdown && core.coherence_breakdown() {
++            let began = host_time();
++            let delta = direct_delta(ranges);
++            let elapsed = host_time().saturating_sub(began);
++            counters.coherence_breakdown_settle(delta, elapsed);
++        }
+         #[cfg(feature = "coherence-trace")]
+         trace_settle(
+             trace_id,
+@@ -454,6 +838,50 @@ impl Coherence {
+     }
+ }
+ 
++/// Computes per-source totals, cross-source overlap, and pure-declared-heap counterfactual delta
++/// from unmerged per-source slices and counterfactual ranges.
++fn build_delta(
++    actual: u64,
++    per_source: &mut [Vec<Range>; SOURCES],
++    cf: &mut Vec<Range>,
++) -> BreakdownDelta {
++    let mut by_source = [0u64; SOURCES];
++    for s in 0..SOURCES {
++        merge(&mut per_source[s]);
++        by_source[s] = bytes(&per_source[s]);
++    }
++    merge(cf);
++    let sum: u64 = by_source.iter().sum();
++    BreakdownDelta {
++        by_source,
++        overlap: sum.saturating_sub(actual),
++        pure_declared_delta: actual.saturating_sub(bytes(cf)),
++    }
++}
++
++/// Computes per-source totals and cross-source overlap for a direct slice passed to `flush` or
++/// `settle` (such as staging spans or restore ranges, with zero pure-declared-heap delta).
++fn direct_delta(ranges: &[Range]) -> BreakdownDelta {
++    let mut by_source = [0u64; SOURCES];
++    let mut merged = ranges.to_vec();
++    merge(&mut merged);
++    let actual = bytes(&merged);
++    let mut per_source: [Vec<Range>; SOURCES] = std::array::from_fn(|_| Vec::new());
++    for &r in ranges {
++        per_source[r.source.index()].push(r);
++    }
++    for s in 0..SOURCES {
++        merge(&mut per_source[s]);
++        by_source[s] = bytes(&per_source[s]);
++    }
++    let sum: u64 = by_source.iter().sum();
++    BreakdownDelta {
++        by_source,
++        overlap: sum.saturating_sub(actual),
++        pure_declared_delta: 0,
++    }
++}
++
+ /// `call` with `ranges` as Vulkan names them: from an array on the stack for up to [`ON_STACK`]
+ /// of them, else collected.
+ fn with_mapped<R>(ranges: &[Range], call: impl FnOnce(&[vk::MappedMemoryRange]) -> R) -> R {
+@@ -546,6 +974,177 @@ fn trace_settle(
+     );
+ }
+ 
++#[cfg(test)]
++mod breakdown_tests {
++    use super::*;
++    use ash::vk::Handle;
++
++    #[test]
++    fn source_encoding_round_trips_and_clamps_unknown() {
++        for (raw, expected) in [
++            (0, CoherenceSource::Other),
++            (1, CoherenceSource::Copied),
++            (2, CoherenceSource::Heap),
++            (3, CoherenceSource::SurfaceStaging),
++            (4, CoherenceSource::RuntimeStaging),
++            (99, CoherenceSource::Other),
++        ] {
++            assert_eq!(CoherenceSource::from_u8(raw), expected);
++            if raw <= 4 {
++                assert_eq!(expected.index(), raw as usize);
++            }
++        }
++    }
++
++    #[test]
++    fn build_delta_accounts_for_sources_overlaps_and_pure_declared_delta() {
++        let mk = |mem, start, len, src| {
++            Range::widened_with_source(vk::DeviceMemory::from_raw(mem), start, len, 4096, 64, src)
++                .unwrap()
++        };
++        // Disjoint adjacent blocks in the same allocation: Copied [0, 64) and Heap [64, 256).
++        let copied_r = mk(1, 0, 64, CoherenceSource::Copied);
++        let heap_r = mk(1, 64, 192, CoherenceSource::Heap);
++        let mut actual = vec![copied_r, heap_r];
++        merge(&mut actual);
++        assert_eq!(actual.len(), 1);
++        assert_eq!(bytes(&actual), 256);
++
++        let mut per_source: [Vec<Range>; SOURCES] = std::array::from_fn(|_| Vec::new());
++        per_source[CoherenceSource::Copied.index()].push(copied_r);
++        per_source[CoherenceSource::Heap.index()].push(heap_r);
++        let mut cf = vec![copied_r]; // heap removed counterfactually
++        let delta = build_delta(bytes(&actual), &mut per_source, &mut cf);
++        assert_eq!(delta.by_source[CoherenceSource::Copied.index()], 64);
++        assert_eq!(delta.by_source[CoherenceSource::Heap.index()], 192);
++        assert_eq!(delta.overlap, 0);
++        assert_eq!(delta.pure_declared_delta, 192);
++        let sum: u64 = delta.by_source.iter().sum();
++        assert_eq!(sum - delta.overlap, bytes(&actual));
++
++        // Cross-source overlapping ranges (e.g. a bound Other buffer inside a Heap range).
++        let other_r = mk(1, 64, 64, CoherenceSource::Other);
++        let mut actual2 = vec![copied_r, heap_r, other_r];
++        merge(&mut actual2);
++        assert_eq!(bytes(&actual2), 256);
++        let mut per_source2: [Vec<Range>; SOURCES] = std::array::from_fn(|_| Vec::new());
++        per_source2[CoherenceSource::Copied.index()].push(copied_r);
++        per_source2[CoherenceSource::Heap.index()].push(heap_r);
++        per_source2[CoherenceSource::Other.index()].push(other_r);
++        // Removing pure-declared heap leaves copied_r [0,64) and other_r [64,128) = 128 B,
++        // so net heap delta is 256 - 128 = 128 B (not 192 B).
++        let mut cf2 = vec![copied_r, other_r];
++        let delta2 = build_delta(bytes(&actual2), &mut per_source2, &mut cf2);
++        assert_eq!(delta2.by_source[CoherenceSource::Copied.index()], 64);
++        assert_eq!(delta2.by_source[CoherenceSource::Heap.index()], 192);
++        assert_eq!(delta2.by_source[CoherenceSource::Other.index()], 64);
++        assert_eq!(delta2.overlap, 64);
++        assert_eq!(delta2.pure_declared_delta, 128);
++        let sum2: u64 = delta2.by_source.iter().sum();
++        assert_eq!(sum2 - delta2.overlap, bytes(&actual2));
++    }
++
++    #[test]
++    fn direct_delta_reconciles_runtime_staging_and_overlap() {
++        let mk = |mem, start, len, src| {
++            Range::widened_with_source(vk::DeviceMemory::from_raw(mem), start, len, 4096, 64, src)
++                .unwrap()
++        };
++        let a = mk(2, 0, 128, CoherenceSource::RuntimeStaging);
++        let b = mk(2, 64, 128, CoherenceSource::RuntimeStaging);
++        let delta = direct_delta(&[a, b]);
++        assert_eq!(delta.by_source[CoherenceSource::RuntimeStaging.index()], 192);
++        assert_eq!(delta.overlap, 0);
++        assert_eq!(delta.pure_declared_delta, 0);
++    }
++
++    /// Early compaction in `Writes::add()` (at power-of-two thresholds >= 64) and consecutive
++    /// same-span writes must keep distinct `CoherenceSource` attributions intact when
++    /// `preserve_sources` is true, while final Vulkan `merge()` still coalesces adjacent ranges.
++    #[test]
++    fn writes_early_merge_preserves_distinct_sources_when_breakdown_enabled() {
++        let mk = |mem, start, len, src| {
++            Range::widened_with_source(
++                vk::DeviceMemory::from_raw(mem),
++                start,
++                len,
++                1 << 20,
++                64,
++                src,
++            )
++            .unwrap()
++        };
++
++        // Case 1: adjacent Copied [0, 4096) and Heap [4096, 8192) inside one DeviceMemory,
++        // plus >= 64 distinct ranges to trigger power-of-two early compaction in `Writes::add`.
++        let mut writes = Writes::new(true);
++        writes.add(Some(mk(1, 0, 4096, CoherenceSource::Copied)));
++        writes.add(Some(mk(1, 4096, 4096, CoherenceSource::Heap)));
++        // Consecutive identical span with two different sources must not drop the second source.
++        writes.add(Some(mk(2, 0, 128, CoherenceSource::Copied)));
++        writes.add(Some(mk(2, 0, 128, CoherenceSource::SurfaceStaging)));
++        // Push enough disjoint ranges to cross the 64 and 128 compaction thresholds.
++        for i in 0..130u64 {
++            let mem = 10 + i;
++            writes.add(Some(mk(mem, 0, 64, CoherenceSource::Other)));
++        }
++
++        // Split by source before final Vulkan merge (mirrors Ranges::of).
++        let mut per_source: [Vec<Range>; SOURCES] = std::array::from_fn(|_| Vec::new());
++        for &r in &writes.ranges {
++            per_source[r.source.index()].push(r);
++        }
++        let mut actual = writes.ranges.clone();
++        merge(&mut actual);
++        // Vulkan still sees [0, 8192) merged into a single range on mem 1.
++        let mem1: Vec<_> = actual
++            .iter()
++            .filter(|r| r.memory == vk::DeviceMemory::from_raw(1))
++            .copied()
++            .collect();
++        assert_eq!(mem1.len(), 1);
++        assert_eq!(bytes(&mem1), 8192);
++
++        let mut cf = Vec::new();
++        let delta = build_delta(bytes(&actual), &mut per_source, &mut cf);
++        assert_eq!(
++            delta.by_source[CoherenceSource::Copied.index()],
++            4096 + 128,
++            "Copied attribution preserved across early merge"
++        );
++        assert_eq!(
++            delta.by_source[CoherenceSource::Heap.index()],
++            4096,
++            "Heap attribution must not be swallowed into adjacent Copied range"
++        );
++        assert_eq!(
++            delta.by_source[CoherenceSource::SurfaceStaging.index()],
++            128,
++            "Consecutive same-span different-source write preserved"
++        );
++        assert_eq!(delta.by_source[CoherenceSource::Other.index()], 130 * 64);
++        assert_eq!(delta.overlap, 128);
++        let sum: u64 = delta.by_source.iter().sum();
++        assert_eq!(sum - delta.overlap, bytes(&actual));
++
++        // Case 2: with preserve_sources = false (breakdown off), Writes uses upstream merge.
++        let mut plain = Writes::new(false);
++        plain.add(Some(mk(1, 0, 4096, CoherenceSource::Copied)));
++        plain.add(Some(mk(1, 4096, 4096, CoherenceSource::Heap)));
++        for i in 0..64u64 {
++            plain.add(Some(mk(10 + i, 0, 64, CoherenceSource::Other)));
++        }
++        let plain_mem1: Vec<_> = plain
++            .ranges
++            .iter()
++            .filter(|r| r.memory == vk::DeviceMemory::from_raw(1))
++            .copied()
++            .collect();
++        assert_eq!(plain_mem1.len(), 1, "disabled breakdown merges across sources");
++        assert_eq!(bytes(&plain_mem1), 8192);
++    }
++}
++
+ #[cfg(all(test, feature = "coherence-trace"))]
+ mod trace_tests {
+     use super::*;
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 8a7d077b1ea9b1ac3cb4bb2641a74f00dc54cac2..cf54e2c7001a5ab11c9da20539208b4b46a8a30a 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -917,7 +917,9 @@ impl CommandBuffer {
+     pub(crate) fn new(queue: Arc<QueueInner>, device: Device, mut gpu: Box<Gpu>) -> CommandBuffer {
+         let look = device.core().heap_ids.look();
+         gpu.segments.push(Segment::default());
+-        gpu.coherence = (device.core().coherence.as_ref()).map(coherence::Coherence::recording);
++        let breakdown = device.core().coherence_breakdown();
++        gpu.coherence =
++            (device.core().coherence.as_ref()).map(|coherence| coherence.recording(breakdown));
+         CommandBuffer {
+             inner: Arc::new(CbInner {
+                 queue,
+@@ -1976,14 +1978,18 @@ impl Building {
+         let (reads_unbound, writes_unbound) = (self.reads_unbound, self.writes_unbound);
+         let gpu = &mut self.gpu;
+         if let Some(held) = &mut gpu.coherence {
+-            let reach = Ranges::of(
++            let (reach, breakdown_nanos) = Ranges::of(
+                 &gpu.kept,
+                 &gpu.blocks,
+                 &gpu.read_blocks,
+                 held,
+                 reads_unbound,
+                 writes_unbound,
++                core.coherence_breakdown(),
+             );
++            let total_breakdown_nanos = held.breakdown_nanos.saturating_add(breakdown_nanos);
++            core.counters
++                .coherence_breakdown_nanos(total_breakdown_nanos);
+             held.reach = reach.map(Arc::new);
+             if let (Some(reach), Some(coherence)) = (&held.reach, &core.coherence) {
+                 coherence.committed(reach);
+@@ -3183,8 +3189,42 @@ impl Building {
+     /// part of the ring (`bytes`), that part is held until both retired.
+     pub(crate) fn carry(&mut self, before: &mut Building, bytes: bool) {
+         self.gpu.fences.carry(&before.gpu.fences);
++        let track_bd = self.gpu.coherence.as_ref().is_some_and(|c| c.breakdown);
++        let (before_declared, before_direct) = if track_bd {
++            let began = crate::times::host_time();
++            let declared = before
++                .gpu
++                .coherence
++                .as_ref()
++                .map(|c| c.declared_heaps.clone())
++                .unwrap_or_default();
++            let direct = before
++                .gpu
++                .coherence
++                .as_ref()
++                .map(|c| c.direct_blocks.clone())
++                .unwrap_or_default();
++            let elapsed = crate::times::host_time().saturating_sub(began);
++            if let Some(held) = self.coherence() {
++                held.breakdown_nanos = held.breakdown_nanos.saturating_add(elapsed);
++            }
++            (declared, direct)
++        } else {
++            (Vec::new(), Vec::new())
++        };
+         for block in &before.gpu.blocks {
+-            self.keep_block(block);
++            if track_bd {
++                let id = block.memory.id;
++                let direct = !before_declared.contains(&id) || before_direct.contains(&id);
++                self.keep_block_internal(block, direct);
++                if before_declared.contains(&id) {
++                    if let Some(held) = self.coherence() {
++                        held.declared_heap(id);
++                    }
++                }
++            } else {
++                self.keep_block_internal(block, false);
++            }
+         }
+         for block in &before.gpu.read_blocks {
+             self.keep_read_block(block);
+@@ -3375,10 +3415,19 @@ impl Building {
+     /// Keeps `block` until the command buffer retires, handed over by the current segment's
+     /// submission part where another API shares it ([`Segment::handed`]).
+     pub(crate) fn keep_block(&mut self, block: &Arc<Block>) {
++        self.keep_block_internal(block, true);
++    }
++
++    fn keep_block_internal(&mut self, block: &Arc<Block>, direct: bool) {
+         let blocks = &mut self.gpu.blocks;
+         if !blocks.iter().rev().any(|kept| Arc::ptr_eq(kept, block)) {
+             blocks.push(Arc::clone(block));
+         }
++        if direct {
++            if let Some(held) = self.coherence() {
++                held.direct_block(block.memory.id);
++            }
++        }
+         // SAFETY: hold, then note: the command buffer's blocks keep `block` now, until it retires
+         // or drops.
+         unsafe { self.hand_block(block) };
+@@ -3387,7 +3436,7 @@ impl Building {
+     /// `heap` is declared (`useHeap:`): kept as [`keep_block`](Self::keep_block) does, and reached
+     /// through addresses alone (`crate::coherence`).
+     pub(crate) fn declare_heap(&mut self, heap: &Arc<Block>) {
+-        self.keep_block(heap);
++        self.keep_block_internal(heap, false);
+         let is_import = matches!(
+             heap.memory.own,
+             Some(crate::memory::Own::Import {
+@@ -3395,8 +3444,10 @@ impl Building {
+                 ..
+             })
+         );
+-        if !self.device.core().keep_declared_shared_heap_coherence || is_import {
+-            if let Some(held) = self.coherence() {
++        let track_declared = !self.device.core().keep_declared_shared_heap_coherence || is_import;
++        if let Some(held) = self.coherence() {
++            held.declared_heap(heap.memory.id);
++            if track_declared {
+                 held.heap(heap.memory.id);
+             }
+         }
+@@ -4157,7 +4208,7 @@ pub(crate) fn retire(
+     // is tested once.
+     if let Some(held) = &gpu.coherence {
+         if let (Some(reach), Some(coherence)) = (&held.reach, &core.coherence) {
+-            coherence.settle(core, coherence::Point::Retirement, &reach.written);
++            coherence.settle_retirement(core, reach);
+             coherence.retired(reach);
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 2bd3014358bcf96e270812a8cb2873a07baf0608..0b4e5e06d09e41b073c2d66b4cdfa17f289d8ee9 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -1571,6 +1571,15 @@ struct Atomics {
+     shared_staging_flushed_bytes: AtomicU64,
+     shared_flush_nanos: AtomicU64,
+     shared_invalidate_nanos: AtomicU64,
++    /// Optional per-source and pure-declared-heap coherence breakdown counters (active only when
++    /// `Device::set_coherence_breakdown(true)` is set).
++    shared_flush_by_source: [AtomicU64; crate::coherence::SOURCES],
++    shared_flush_overlap_bytes: AtomicU64,
++    shared_invalidate_by_source: [AtomicU64; crate::coherence::SOURCES],
++    shared_invalidate_overlap_bytes: AtomicU64,
++    shared_pure_declared_heap_flush_delta_bytes: AtomicU64,
++    shared_pure_declared_heap_invalidate_delta_bytes: AtomicU64,
++    shared_breakdown_nanos: AtomicU64,
+     /// Segment ends whose barrier reaches the host, for the tests.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     host_reaches: AtomicU64,
+@@ -2006,6 +2015,68 @@ impl Counters {
+         }
+     }
+ 
++    /// Adds wall nanoseconds spent computing coherence breakdown metrics.
++    pub(crate) fn coherence_breakdown_nanos(&self, nanos: u64) {
++        if nanos > 0 {
++            self.atomics.shared_breakdown_nanos.fetch_add(nanos, Relaxed);
++        }
++    }
++
++    /// Records per-source and pure-declared-heap breakdown bytes for a flush call.
++    pub(crate) fn coherence_breakdown_flush(
++        &self,
++        delta: crate::coherence::BreakdownDelta,
++        nanos: u64,
++    ) {
++        let a = &self.atomics;
++        for (slot, &bytes) in a.shared_flush_by_source.iter().zip(&delta.by_source) {
++            if bytes > 0 {
++                slot.fetch_add(bytes, Relaxed);
++            }
++        }
++        if delta.overlap > 0 {
++            a.shared_flush_overlap_bytes
++                .fetch_add(delta.overlap, Relaxed);
++        }
++        if delta.pure_declared_delta > 0 {
++            a.shared_pure_declared_heap_flush_delta_bytes
++                .fetch_add(delta.pure_declared_delta, Relaxed);
++        }
++        self.coherence_breakdown_nanos(nanos);
++    }
++
++    /// Records per-source and pure-declared-heap breakdown bytes for a settle (flush + invalidate).
++    pub(crate) fn coherence_breakdown_settle(
++        &self,
++        delta: crate::coherence::BreakdownDelta,
++        nanos: u64,
++    ) {
++        let a = &self.atomics;
++        for (slot, &bytes) in a.shared_flush_by_source.iter().zip(&delta.by_source) {
++            if bytes > 0 {
++                slot.fetch_add(bytes, Relaxed);
++            }
++        }
++        for (slot, &bytes) in a.shared_invalidate_by_source.iter().zip(&delta.by_source) {
++            if bytes > 0 {
++                slot.fetch_add(bytes, Relaxed);
++            }
++        }
++        if delta.overlap > 0 {
++            a.shared_flush_overlap_bytes
++                .fetch_add(delta.overlap, Relaxed);
++            a.shared_invalidate_overlap_bytes
++                .fetch_add(delta.overlap, Relaxed);
++        }
++        if delta.pure_declared_delta > 0 {
++            a.shared_pure_declared_heap_flush_delta_bytes
++                .fetch_add(delta.pure_declared_delta, Relaxed);
++            a.shared_pure_declared_heap_invalidate_delta_bytes
++                .fetch_add(delta.pure_declared_delta, Relaxed);
++        }
++        self.coherence_breakdown_nanos(nanos);
++    }
++
+     /// A `vkQueueSubmit2` call that took `nanos` nanoseconds ([`Metrics::submit_call_nanos`]).
+     pub(crate) fn submit_call(&self, nanos: u64) {
+         let a = &self.atomics;
+@@ -3001,6 +3072,25 @@ impl Counters {
+             shared_staging_flushed_bytes: a.shared_staging_flushed_bytes.load(Relaxed),
+             shared_flush_nanos: a.shared_flush_nanos.load(Relaxed),
+             shared_invalidate_nanos: a.shared_invalidate_nanos.load(Relaxed),
++            shared_flush_other_bytes: a.shared_flush_by_source[0].load(Relaxed),
++            shared_flush_copied_bytes: a.shared_flush_by_source[1].load(Relaxed),
++            shared_flush_heap_bytes: a.shared_flush_by_source[2].load(Relaxed),
++            shared_flush_surface_staging_bytes: a.shared_flush_by_source[3].load(Relaxed),
++            shared_flush_runtime_staging_bytes: a.shared_flush_by_source[4].load(Relaxed),
++            shared_flush_overlap_bytes: a.shared_flush_overlap_bytes.load(Relaxed),
++            shared_invalidate_other_bytes: a.shared_invalidate_by_source[0].load(Relaxed),
++            shared_invalidate_copied_bytes: a.shared_invalidate_by_source[1].load(Relaxed),
++            shared_invalidate_heap_bytes: a.shared_invalidate_by_source[2].load(Relaxed),
++            shared_invalidate_surface_staging_bytes: a.shared_invalidate_by_source[3].load(Relaxed),
++            shared_invalidate_runtime_staging_bytes: a.shared_invalidate_by_source[4].load(Relaxed),
++            shared_invalidate_overlap_bytes: a.shared_invalidate_overlap_bytes.load(Relaxed),
++            shared_pure_declared_heap_flush_delta_bytes: a
++                .shared_pure_declared_heap_flush_delta_bytes
++                .load(Relaxed),
++            shared_pure_declared_heap_invalidate_delta_bytes: a
++                .shared_pure_declared_heap_invalidate_delta_bytes
++                .load(Relaxed),
++            shared_breakdown_nanos: a.shared_breakdown_nanos.load(Relaxed),
+             submit_call_nanos: a.submit_call_nanos.load(Relaxed),
+             submit_call_max_nanos: a.submit_call_max_nanos.load(Relaxed),
+             pipeline_creation_nanos: a.pipeline_creation_nanos.load(Relaxed),
+@@ -3608,6 +3698,56 @@ pub struct Metrics {
+     /// memory took, from each call to its return, in total, as
+     /// [`shared_flush_nanos`](Self::shared_flush_nanos) counts the flushes'.
+     pub shared_invalidate_nanos: u64,
++    /// No Metal counterpart: flushed Shared bytes attributed to [`CoherenceSource::Other`](crate::CoherenceSource::Other)
++    /// blocks when [`Device::set_coherence_breakdown`](crate::Device::set_coherence_breakdown) is
++    /// enabled (0 otherwise). Merged within this source per call.
++    pub shared_flush_other_bytes: u64,
++    /// No Metal counterpart: flushed Shared bytes attributed to [`CoherenceSource::Copied`](crate::CoherenceSource::Copied)
++    /// blocks when coherence breakdown is enabled.
++    pub shared_flush_copied_bytes: u64,
++    /// No Metal counterpart: flushed Shared bytes attributed to [`CoherenceSource::Heap`](crate::CoherenceSource::Heap)
++    /// blocks when coherence breakdown is enabled.
++    pub shared_flush_heap_bytes: u64,
++    /// No Metal counterpart: flushed Shared bytes attributed to [`CoherenceSource::SurfaceStaging`](crate::CoherenceSource::SurfaceStaging)
++    /// blocks when coherence breakdown is enabled.
++    pub shared_flush_surface_staging_bytes: u64,
++    /// No Metal counterpart: flushed Shared bytes attributed to [`CoherenceSource::RuntimeStaging`](crate::CoherenceSource::RuntimeStaging)
++    /// regions when coherence breakdown is enabled.
++    pub shared_flush_runtime_staging_bytes: u64,
++    /// No Metal counterpart: cross-source overlap bytes for Shared flushes when coherence
++    /// breakdown is enabled, satisfying `other + copied + heap + surface_staging + runtime_staging
++    /// - overlap == shared_flushed_bytes` across any interval with breakdown enabled.
++    pub shared_flush_overlap_bytes: u64,
++    /// No Metal counterpart: invalidated Shared bytes attributed to [`CoherenceSource::Other`](crate::CoherenceSource::Other)
++    /// blocks when coherence breakdown is enabled.
++    pub shared_invalidate_other_bytes: u64,
++    /// No Metal counterpart: invalidated Shared bytes attributed to [`CoherenceSource::Copied`](crate::CoherenceSource::Copied)
++    /// blocks when coherence breakdown is enabled.
++    pub shared_invalidate_copied_bytes: u64,
++    /// No Metal counterpart: invalidated Shared bytes attributed to [`CoherenceSource::Heap`](crate::CoherenceSource::Heap)
++    /// blocks when coherence breakdown is enabled.
++    pub shared_invalidate_heap_bytes: u64,
++    /// No Metal counterpart: invalidated Shared bytes attributed to [`CoherenceSource::SurfaceStaging`](crate::CoherenceSource::SurfaceStaging)
++    /// blocks when coherence breakdown is enabled.
++    pub shared_invalidate_surface_staging_bytes: u64,
++    /// No Metal counterpart: invalidated Shared bytes attributed to [`CoherenceSource::RuntimeStaging`](crate::CoherenceSource::RuntimeStaging)
++    /// regions when coherence breakdown is enabled.
++    pub shared_invalidate_runtime_staging_bytes: u64,
++    /// No Metal counterpart: cross-source overlap bytes for Shared invalidates when coherence
++    /// breakdown is enabled, satisfying `other + copied + heap + surface_staging + runtime_staging
++    /// - overlap == shared_invalidated_bytes` across any interval with breakdown enabled.
++    pub shared_invalidate_overlap_bytes: u64,
++    /// No Metal counterpart: net extra flushed bytes caused by keeping pure-declared Shared heaps
++    /// (blocks kept only through `use_heap`, after merging with all other ranges in the same
++    /// submission or settle) when coherence breakdown is enabled; actual maintenance is unchanged.
++    pub shared_pure_declared_heap_flush_delta_bytes: u64,
++    /// No Metal counterpart: net extra invalidated bytes caused by keeping pure-declared Shared
++    /// heaps (after merging with all other ranges in the same settle) when coherence breakdown is
++    /// enabled; actual maintenance is unchanged.
++    pub shared_pure_declared_heap_invalidate_delta_bytes: u64,
++    /// No Metal counterpart: wall nanoseconds spent computing coherence breakdown accounting
++    /// (0 when breakdown is disabled).
++    pub shared_breakdown_nanos: u64,
+     /// The nanoseconds of [`host_time`](crate::host_time) those calls took, from each call to
+     /// its return, in total: the time inside the driver, which a driver may spend holding the call
+     /// while another thread is inside a memory call
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 7cc606018f86931c77e110c89e1ed2d17492b121..19159c3c2b1222d9a9fad191261470735024a181 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -395,6 +395,9 @@ pub(crate) struct Core {
+     /// `DriverBug::DeclaredSharedHeapCoherence` applies to this device's driver: keep full cache
+     /// maintenance for runtime-allocated Shared heaps declared via `use_heap`.
+     pub(crate) keep_declared_shared_heap_coherence: bool,
++    /// Diagnostic Shared cache-maintenance attribution by source and pure-declared-heap delta
++    /// ([`Device::set_coherence_breakdown`]); off by default so ordinary runs pay no extra work.
++    pub(crate) coherence_breakdown: AtomicBool,
+     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
+     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
+     pub(crate) fault: Option<ash::ext::device_fault::Device>,
+@@ -1585,6 +1588,7 @@ impl Device {
+             keep_declared_shared_heap_coherence: capabilities
+                 .driver_bugs
+                 .contains(&floor::DriverBug::DeclaredSharedHeapCoherence),
++            coherence_breakdown: AtomicBool::new(false),
+             fault,
+             mesh,
+             indirect,
+@@ -2085,6 +2089,22 @@ impl Device {
+         }
+     }
+ 
++    /// No Metal counterpart: enables or disables diagnostic Shared cache-maintenance attribution
++    /// by block source ([`CoherenceSource`](crate::CoherenceSource)) and hypothetical
++    /// pure-declared-heap maintenance deltas. Does not change actual Vulkan cache maintenance.
++    pub fn set_coherence_breakdown(&self, enabled: bool) {
++        self.shared
++            .core
++            .coherence_breakdown
++            .store(enabled, Ordering::Relaxed);
++    }
++
++    /// No Metal counterpart: whether diagnostic Shared cache-maintenance attribution is enabled
++    /// ([`Device::set_coherence_breakdown`]).
++    pub fn coherence_breakdown(&self) -> bool {
++        self.shared.core.coherence_breakdown()
++    }
++
+     /// No Metal counterpart: whether device creation enabled Vulkan's
+     /// `bufferDeviceAddressCaptureReplay`, which it does where the device reports it and its driver
+     /// is not one of [`DriverBug::CaptureReplay`]: then every allocation of the pool is made with
+@@ -2774,6 +2794,12 @@ pub(crate) fn enables_digest(
+ }
+ 
+ impl Core {
++    /// Whether diagnostic Shared cache-maintenance attribution is enabled
++    /// ([`Device::set_coherence_breakdown`]).
++    pub(crate) fn coherence_breakdown(&self) -> bool {
++        self.coherence_breakdown.load(Ordering::Relaxed)
++    }
++
+     /// Lowering and attachment tracking must choose the same source for a colour.
+     pub(crate) fn tile_reads(&self, samples: u32) -> bool {
+         self.tile_image_color_read && (samples == 1 || !self.avoid_multisample_tile_read)
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 091419ddb6ccf1ee465700f5f15fc4cbfc430c59..a6ca8647b01708d324ab32475297c5b22e21d712 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -96,6 +96,7 @@ pub use arrays::{IndexClass, IndexGrant, ResourceId};
+ pub use blit::{BlitCommandEncoder, BlitOption, BufferLayout, TexturePlace};
+ pub use block::Block;
+ pub use buffer::{Buffer, ModifiedRange, MAX_BUFFER_LENGTH, WHOLE_COPY_IN};
++pub use coherence::CoherenceSource;
+ pub use command::{CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss};
+ pub use command_records::{CommandRecord, CommandRecords, RecordedDraw};
+ pub use counters::{
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index c472fae4a04dfebfb95ff83e0284c44b1206930e..0e983d09a2cc7f342a79c952a9bab38e34a38786 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -21,7 +21,7 @@ use std::collections::{HashSet, VecDeque};
+ use std::ops::Range;
+ use std::panic::{self, AssertUnwindSafe};
+ use std::ptr::NonNull;
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+ use std::time::{Duration, Instant};
+ 
+@@ -889,6 +889,8 @@ pub(crate) struct Block {
+     /// Of a Shared block whose host writes the consumer announces
+     /// ([`crate::Block::announce_host_writes`]): set once, from then on.
+     pub(crate) announced: AtomicBool,
++    /// Diagnostic source tag for Shared coherence attribution ([`crate::CoherenceSource`]).
++    coherence_source: AtomicU8,
+ }
+ 
+ impl Block {
+@@ -907,9 +909,20 @@ impl Block {
+             #[cfg(unix)]
+             dma_buf: None,
+             announced: AtomicBool::new(false),
++            coherence_source: AtomicU8::new(crate::coherence::CoherenceSource::Other as u8),
+         }
+     }
+ 
++    /// Diagnostic source tag for Shared coherence attribution.
++    pub(crate) fn coherence_source(&self) -> crate::coherence::CoherenceSource {
++        crate::coherence::CoherenceSource::from_u8(self.coherence_source.load(Ordering::Relaxed))
++    }
++
++    /// Sets the diagnostic source tag for Shared coherence attribution.
++    pub(crate) fn set_coherence_source(&self, source: crate::coherence::CoherenceSource) {
++        self.coherence_source.store(source as u8, Ordering::Relaxed);
++    }
++
+     /// A texture over this block needs its copy in only after a write the runtime
+     /// sees. The consumer can opt a mapped block in by announcing its host writes.
+     pub(crate) fn copies_on_events(&self) -> bool {
+@@ -950,6 +963,7 @@ impl Block {
+             #[cfg(unix)]
+             dma_buf: None,
+             announced: AtomicBool::new(false),
++            coherence_source: AtomicU8::new(crate::coherence::CoherenceSource::Other as u8),
+         }
+     }
+ 
+@@ -977,6 +991,7 @@ impl Block {
+             #[cfg(unix)]
+             dma_buf: None,
+             announced: AtomicBool::new(false),
++            coherence_source: AtomicU8::new(crate::coherence::CoherenceSource::Other as u8),
+         }
+     }
+ }
+@@ -5150,6 +5165,7 @@ pub(crate) fn sparse_block(
+         #[cfg(unix)]
+         dma_buf: None,
+         announced: AtomicBool::new(false),
++        coherence_source: AtomicU8::new(crate::coherence::CoherenceSource::Other as u8),
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/staging.rs b/crates/metal2vulkan-runtime/src/staging.rs
+index b5bd03cb5a9957bdde5409d13205a450d80b5360..49269f9086b64bd4cf48a2267a4eae64d8babe37 100644
+--- a/crates/metal2vulkan-runtime/src/staging.rs
++++ b/crates/metal2vulkan-runtime/src/staging.rs
+@@ -310,7 +310,14 @@ impl Stage {
+     /// the copy are flushed over, and its reads after it invalidated over (`crate::coherence`).
+     /// The memory is mapped whole, of the Shared type.
+     pub(crate) fn range(&self, atom: u64) -> Option<Range> {
+-        Range::widened(self.memory, self.offset, self.len, self.size, atom)
++        Range::widened_with_source(
++            self.memory,
++            self.offset,
++            self.len,
++            self.size,
++            atom,
++            crate::coherence::CoherenceSource::RuntimeStaging,
++        )
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 398d4aab3894a696fabf2def577972cf35d4238c..3de00a06f6ff607d5fc645e212d64e9ac6a588ff 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -73,7 +73,7 @@
+ use crate::alias;
+ use crate::buffer::{BufferInner, BufferObject, DeviceCopy};
+ use crate::capture::{self, Changes, CopyIn, Modified};
+-use crate::coherence::{self, Point, Range, Ranges};
++use crate::coherence::{self, Range, Ranges};
+ use crate::command::{self, CbInner, CommandBufferError, DeviceLoss, Handler, Pending, Segment};
+ use crate::complete;
+ use crate::counters::{home_moves, Counters, Gauge, Metric, Part, Site};
+@@ -4238,17 +4238,7 @@ fn submit(
+         if let Some(flushes) = flushes {
+             let Flushes { reached, copied } = *flushes;
+             if let Some(coherence) = &core.coherence {
+-                match (copied.is_empty(), &reached[..]) {
+-                    (true, [one]) => coherence.flush(core, Point::Reach, &one.reached),
+-                    _ => {
+-                        let mut flushed = copied;
+-                        flushed.extend(
+-                            (reached.iter()).flat_map(|ranges| ranges.reached.iter().copied()),
+-                        );
+-                        coherence::merge(&mut flushed);
+-                        coherence.flush(core, Point::Reach, &flushed);
+-                    }
+-                }
++                coherence.flush_reach(core, copied, &reached);
+             }
+         }
+         let asked = times::host_time();
+diff --git a/crates/metal2vulkan-runtime/src/tests/coherence.rs b/crates/metal2vulkan-runtime/src/tests/coherence.rs
+index fdcc4974e7b7b5142357c57eb375e6dd39d6787d..e665faac1d4ae033bc6cd0a89ccef6cdc15e87a1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/tests/coherence.rs
+@@ -2127,4 +2127,104 @@ mod on_device {
+             );
+         });
+     }
++
++    /// Under the view: enabling `Device::set_coherence_breakdown(true)` attributes flushed and
++    /// invalidated bytes by block `CoherenceSource` such that
++    /// `other + copied + heap + surface_staging + runtime_staging - overlap == total` holds
++    /// across Reach, Retirement, and Staging calls; disabling it adds zero breakdown bytes.
++    #[test]
++    fn coherence_breakdown_attributes_sources_and_stops_when_disabled() {
++        use crate::CoherenceSource;
++        let _recording = Recording::start();
++        each_device_under_the_view(Label::Coherence, |name, _, device, _| {
++            let counters = Seen {
++                name,
++                device: &device,
++            };
++            let queue = device.new_command_queue(16).expect("a queue");
++            let copied_block = device
++                .take_block(MemoryClass::Shared, 4096)
++                .expect("a copied block");
++            copied_block.set_coherence_source(CoherenceSource::Copied);
++            let staging_block = device
++                .take_block(MemoryClass::Shared, 4096)
++                .expect("a surface staging block");
++            staging_block.set_coherence_source(CoherenceSource::SurfaceStaging);
++            let copied_buf = device
++                .new_buffer(copied_block.id, 0, 4096, None)
++                .expect("copied buf");
++            let staging_buf = device
++                .new_buffer(staging_block.id, 0, 4096, None)
++                .expect("staging buf");
++
++            // Disabled by default: breakdown counters stay zero.
++            assert!(!device.coherence_breakdown(), "{name}: default off");
++            let before_off = counters.metrics();
++            {
++                let cb = queue.command_buffer().expect("cb");
++                let mut blit = cb.blit_command_encoder().expect("blit");
++                blit.copy_from_buffer_to_buffer(&staging_buf, 0, &copied_buf, 0, 4096)
++                    .expect("copy");
++                blit.end_encoding();
++                run(name, &cb);
++            }
++            let after_off = counters.metrics();
++            assert!(after_off.shared_flushed_bytes > before_off.shared_flushed_bytes);
++            assert_eq!(
++                after_off.shared_flush_copied_bytes - before_off.shared_flush_copied_bytes,
++                0
++            );
++            assert_eq!(
++                after_off.shared_flush_surface_staging_bytes
++                    - before_off.shared_flush_surface_staging_bytes,
++                0
++            );
++
++            // Enabled: breakdown reconciles exactly with flushed and invalidated totals.
++            device.set_coherence_breakdown(true);
++            assert!(device.coherence_breakdown(), "{name}: enabled");
++            let before_on = counters.metrics();
++            {
++                let cb = queue.command_buffer().expect("cb");
++                let mut blit = cb.blit_command_encoder().expect("blit");
++                blit.copy_from_buffer_to_buffer(&staging_buf, 0, &copied_buf, 0, 4096)
++                    .expect("copy");
++                blit.end_encoding();
++                run(name, &cb);
++            }
++            let after_on = counters.metrics();
++            device.set_coherence_breakdown(false);
++
++            let df = |f: fn(&Metrics) -> u64| f(&after_on) - f(&before_on);
++            let flushed = df(|m| m.shared_flushed_bytes);
++            let invalidated = df(|m| m.shared_invalidated_bytes);
++            let f_copied = df(|m| m.shared_flush_copied_bytes);
++            let f_staging = df(|m| m.shared_flush_surface_staging_bytes);
++            let f_sum = df(|m| m.shared_flush_other_bytes)
++                + f_copied
++                + df(|m| m.shared_flush_heap_bytes)
++                + f_staging
++                + df(|m| m.shared_flush_runtime_staging_bytes);
++            let f_overlap = df(|m| m.shared_flush_overlap_bytes);
++            assert_eq!(f_sum - f_overlap, flushed, "{name}: flush breakdown identity");
++            assert!(f_copied >= 8192, "{name}: copied reaches + retires ({f_copied})");
++            assert!(f_staging >= 4096, "{name}: surface staging reaches ({f_staging})");
++
++            let i_copied = df(|m| m.shared_invalidate_copied_bytes);
++            let i_staging = df(|m| m.shared_invalidate_surface_staging_bytes);
++            let i_sum = df(|m| m.shared_invalidate_other_bytes)
++                + i_copied
++                + df(|m| m.shared_invalidate_heap_bytes)
++                + i_staging
++                + df(|m| m.shared_invalidate_runtime_staging_bytes);
++            let i_overlap = df(|m| m.shared_invalidate_overlap_bytes);
++            assert_eq!(
++                i_sum - i_overlap,
++                invalidated,
++                "{name}: invalidate breakdown identity"
++            );
++            assert!(i_copied >= 4096, "{name}: copied invalidated ({i_copied})");
++            assert_eq!(i_staging, 0, "{name}: read-only staging source not invalidated");
++        });
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index bd9f14f30ad5fd7012ed61304140208758d5f2d5..4a04b106a7007fdd562b2a2dbd0bb392c116fd9b 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -11352,7 +11352,7 @@ pub(crate) trait TextureObject {
+                 at: Some(at),
+             }) = &image._under
+             {
+-                return crate::coherence::Range::of_block(&block.memory, *at, image.bytes, atom);
++                return crate::coherence::Range::of_block(block, *at, image.bytes, atom);
+             }
+         }
+         None
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 2d190608585d18f66f56aff633f9fc2f244cd827..352055f4931a5bb24e1059428f41029ad069d30c 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2713;
++pub const RUNTIME_VERSION: u32 = 2714;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index e186207ab9c1145cb506fa2c223327698ee110b3..7b753c25e28d04b912c2ae04bd510480eb436e0a 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -684,6 +684,7 @@ enum	metal2vulkan-runtime::BoundState	#[derive(Clone, Copy, Debug, PartialEq, Eq
+ enum	metal2vulkan-runtime::BufferTextureClass	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum BufferTextureClass
+ enum	metal2vulkan-runtime::ChromaPairsGap	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum ChromaPairsGap
+ enum	metal2vulkan-runtime::ChromaPairsRule	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum ChromaPairsRule
++enum	metal2vulkan-runtime::CoherenceSource	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] #[repr(u8)] pub enum CoherenceSource
+ enum	metal2vulkan-runtime::CommandBufferError	#[derive(Clone, Copy, Debug, PartialEq, Eq)] #[non_exhaustive] pub enum CommandBufferError
+ enum	metal2vulkan-runtime::CommandBufferStatus	#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CommandBufferStatus
+ enum	metal2vulkan-runtime::CompareFunction	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum CompareFunction
+@@ -1906,15 +1907,30 @@ field	metal2vulkan-runtime::Metrics.scheduled_to_gpu_start	pub scheduled_to_gpu_
+ field	metal2vulkan-runtime::Metrics.scheduled_to_gpu_start_behind_nanos	pub scheduled_to_gpu_start_behind_nanos: u64
+ field	metal2vulkan-runtime::Metrics.scheduled_to_gpu_start_nanos	pub scheduled_to_gpu_start_nanos: u64
+ field	metal2vulkan-runtime::Metrics.segment_end_barriers	pub segment_end_barriers: u64
++field	metal2vulkan-runtime::Metrics.shared_breakdown_nanos	pub shared_breakdown_nanos: u64
+ field	metal2vulkan-runtime::Metrics.shared_coherence_failures	pub shared_coherence_failures: u64
+ field	metal2vulkan-runtime::Metrics.shared_event_flushed_bytes	pub shared_event_flushed_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_flush_copied_bytes	pub shared_flush_copied_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_flush_heap_bytes	pub shared_flush_heap_bytes: u64
+ field	metal2vulkan-runtime::Metrics.shared_flush_nanos	pub shared_flush_nanos: u64
++field	metal2vulkan-runtime::Metrics.shared_flush_other_bytes	pub shared_flush_other_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_flush_overlap_bytes	pub shared_flush_overlap_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_flush_runtime_staging_bytes	pub shared_flush_runtime_staging_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_flush_surface_staging_bytes	pub shared_flush_surface_staging_bytes: u64
+ field	metal2vulkan-runtime::Metrics.shared_flushed_bytes	pub shared_flushed_bytes: u64
+ field	metal2vulkan-runtime::Metrics.shared_flushes	pub shared_flushes: u64
++field	metal2vulkan-runtime::Metrics.shared_invalidate_copied_bytes	pub shared_invalidate_copied_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_invalidate_heap_bytes	pub shared_invalidate_heap_bytes: u64
+ field	metal2vulkan-runtime::Metrics.shared_invalidate_nanos	pub shared_invalidate_nanos: u64
++field	metal2vulkan-runtime::Metrics.shared_invalidate_other_bytes	pub shared_invalidate_other_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_invalidate_overlap_bytes	pub shared_invalidate_overlap_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_invalidate_runtime_staging_bytes	pub shared_invalidate_runtime_staging_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_invalidate_surface_staging_bytes	pub shared_invalidate_surface_staging_bytes: u64
+ field	metal2vulkan-runtime::Metrics.shared_invalidated_bytes	pub shared_invalidated_bytes: u64
+ field	metal2vulkan-runtime::Metrics.shared_invalidates	pub shared_invalidates: u64
+ field	metal2vulkan-runtime::Metrics.shared_long_reuses	pub shared_long_reuses: u64
++field	metal2vulkan-runtime::Metrics.shared_pure_declared_heap_flush_delta_bytes	pub shared_pure_declared_heap_flush_delta_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_pure_declared_heap_invalidate_delta_bytes	pub shared_pure_declared_heap_invalidate_delta_bytes: u64
+ field	metal2vulkan-runtime::Metrics.shared_reach_flushed_bytes	pub shared_reach_flushed_bytes: u64
+ field	metal2vulkan-runtime::Metrics.shared_remade_after_frees	pub shared_remade_after_frees: u64
+ field	metal2vulkan-runtime::Metrics.shared_retire_flushed_bytes	pub shared_retire_flushed_bytes: u64
+@@ -6299,6 +6315,7 @@ method	metal2vulkan-runtime::Block::capture_info	pub fn capture_info(&self) -> R
+ method	metal2vulkan-runtime::Block::external_writes_done	pub fn external_writes_done(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::Block::host_writes_done	pub fn host_writes_done(&self, start: u64, end: u64) -> Result<(), Error>
+ method	metal2vulkan-runtime::Block::is_non_coherent_import	pub fn is_non_coherent_import(&self) -> bool
++method	metal2vulkan-runtime::Block::set_coherence_source	pub fn set_coherence_source(&self, source: crate::coherence::CoherenceSource)
+ method	metal2vulkan-runtime::Block::wait_until_ready	pub fn wait_until_ready(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::BlockId::get	pub fn get(self) -> u64
+ method	metal2vulkan-runtime::Buffer::block	pub fn block(&self) -> BlockId
+@@ -6411,6 +6428,7 @@ method	metal2vulkan-runtime::DepthStencilState::precision_note	pub fn precision_
+ method	metal2vulkan-runtime::Device::argument_buffers_support	pub fn argument_buffers_support(&self) -> ArgumentBuffersTier
+ method	metal2vulkan-runtime::Device::buffer_alignment	pub fn buffer_alignment(&self) -> u64
+ method	metal2vulkan-runtime::Device::buffer_device_address_capture_replay	pub fn buffer_device_address_capture_replay(&self) -> bool
++method	metal2vulkan-runtime::Device::coherence_breakdown	pub fn coherence_breakdown(&self) -> bool
+ method	metal2vulkan-runtime::Device::counters	pub fn counters(&self) -> Counters
+ method	metal2vulkan-runtime::Device::default_sample_positions	pub fn default_sample_positions(&self, count: u32) -> Result<Vec<SamplePosition>, Error>
+ method	metal2vulkan-runtime::Device::dma_buf_granule	#[cfg(unix)] pub fn dma_buf_granule(&self) -> Option<u64>
+@@ -6467,6 +6485,7 @@ method	metal2vulkan-runtime::Device::replay_identity	pub fn replay_identity(&sel
+ method	metal2vulkan-runtime::Device::replay_indirect_command_zeros	pub fn replay_indirect_command_zeros(&self, capture: BlockCaptureInfo, identity: &[u8]) -> Result<(), Error>
+ method	metal2vulkan-runtime::Device::report_loss	pub fn report_loss(&self, loss: DeviceLoss)
+ method	metal2vulkan-runtime::Device::restore_managed_buffer	pub fn restore_managed_buffer(&self, bytes: (BlockId, u64), copy: Option<(BlockId, u64)>, length: u64, written: bool) -> Result<Buffer, Error>
++method	metal2vulkan-runtime::Device::set_coherence_breakdown	pub fn set_coherence_breakdown(&self, enabled: bool)
+ method	metal2vulkan-runtime::Device::settle_managed_copies	pub fn settle_managed_copies(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::Device::supports_function_pointers	pub fn supports_function_pointers(&self) -> bool
+ method	metal2vulkan-runtime::Device::supports_function_pointers_from_render	pub fn supports_function_pointers_from_render(&self) -> bool
+@@ -8910,6 +8929,11 @@ variant	metal2vulkan-runtime::ChromaPairsRule::Levels	Levels
+ variant	metal2vulkan-runtime::ChromaPairsRule::OddWidth	OddWidth
+ variant	metal2vulkan-runtime::ChromaPairsRule::TextureType	TextureType
+ variant	metal2vulkan-runtime::ChromaPairsRule::View	View
++variant	metal2vulkan-runtime::CoherenceSource::Copied	Copied = 1
++variant	metal2vulkan-runtime::CoherenceSource::Heap	Heap = 2
++variant	metal2vulkan-runtime::CoherenceSource::Other	Other = 0
++variant	metal2vulkan-runtime::CoherenceSource::RuntimeStaging	RuntimeStaging = 4
++variant	metal2vulkan-runtime::CoherenceSource::SurfaceStaging	SurfaceStaging = 3
+ variant	metal2vulkan-runtime::CommandBufferError::DeviceLost	DeviceLost { in_flight: bool }
+ variant	metal2vulkan-runtime::CommandBufferError::InvalidResource	InvalidResource
+ variant	metal2vulkan-runtime::CommandBufferError::NotRun	NotRun

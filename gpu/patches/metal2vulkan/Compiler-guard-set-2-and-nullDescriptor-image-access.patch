@@ -1,0 +1,1515 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:49:16 +0800
+Subject: [PATCH] Compiler: guard set-2 and !nullDescriptor image accesses and
+ mask set-2 slot indices
+
+Guard image, texel buffer and mip queries, hoist implicit derivatives and mask plane indices. Track live fetch tails in binding 7, including allocation and release. Bump semantics and runtime cache versions.
+
+Upstream-Status: Pending
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/arrays.rs     |  15 +-
+ crates/metal2vulkan-runtime/src/floor.rs      |   4 +-
+ .../metal2vulkan-runtime/src/tests/arrays.rs  |  24 ++
+ crates/metal2vulkan/src/cache/mod.rs          |   4 +-
+ .../metal2vulkan/src/lower/fragment/color.rs  | 176 ++++++++++----
+ crates/metal2vulkan/src/lower/sampler/emit.rs |  11 +-
+ .../metal2vulkan/src/lower/sampler/planes.rs  |  60 +++--
+ .../metal2vulkan/src/lower/sampler/xr_srgb.rs |  14 +-
+ crates/metal2vulkan/src/lower/texture/emit.rs |  46 +++-
+ .../metal2vulkan/src/lower/texture/planes.rs  |  81 +++----
+ crates/metal2vulkan/src/lower/texture/rows.rs |  74 ++++--
+ crates/metal2vulkan/src/pipeline/link.rs      |  12 +-
+ crates/metal2vulkan/src/pipeline/mod.rs       |   3 +-
+ crates/metal2vulkan/src/spirv/interp/sched.rs |  18 +-
+ .../src/tests/engine_heap_levels.rs           | 130 +++++++++++
+ .../metal2vulkan/src/tests/engine_identity.rs | 221 ++++++++++++++++++
+ .../src/tests/engine_ycbcr_planes.rs          | 155 ++++++++++++
+ crates/metal2vulkan/tests/api_signatures.tsv  |   6 +
+ crates/metal2vulkan/tests/api_surface.rs      |   3 +
+ 19 files changed, 892 insertions(+), 165 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index 8d3fc3f85cb1fabc2a44f3328aee03a9ba5b4f28..612674c161d675b445dca3d638085fe517dc8189 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -84,7 +84,8 @@ use crate::Device;
+ use ash::vk;
+ use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
+ use metal2vulkan::pipeline::{
+-    INPUT_ATTACHMENT_SET, IN_PLACE_COLORS, OCCUPANCY_BINDING, OCCUPANCY_SAMPLED_WORD_BASE,
++    INPUT_ATTACHMENT_SET, IN_PLACE_COLORS, OCCUPANCY_BINDING, OCCUPANCY_FETCH_WORD_BASE,
++    OCCUPANCY_SAMPLED_WORD_BASE,
+     OCCUPANCY_SECOND_PLANE_WORD_BASE, OCCUPANCY_STORAGE_TEXEL_WORD_BASE,
+     OCCUPANCY_STORAGE_WORD_BASE, OCCUPANCY_UNIFORM_TEXEL_WORD_BASE, OCCUPANCY_WORDS,
+     SECOND_PLANE_SET,
+@@ -425,7 +426,7 @@ impl Occupancy {
+         let i = (base + (index >> 5)) as usize;
+         let bit = 1 << (index & 31);
+         let old = self.words[i];
+-        let new = if live && index != 0 {
++        let new = if live && (index != 0 || base == OCCUPANCY_FETCH_WORD_BASE) {
+             old | bit
+         } else {
+             old & !bit
+@@ -1727,6 +1728,11 @@ impl Arrays {
+         element: u32,
+         (view, layout): Sampled,
+     ) {
++        // Publish the bit and descriptor under the same lock. Vacating writes the fallback view.
++        let mut occupancy = self.occupancy.as_ref().map(|bits| lock(bits));
++        if let Some(bits) = &mut occupancy {
++            bits.set(OCCUPANCY_SECOND_PLANE_WORD_BASE, element, view != self.null_sampled());
++        }
+         let info = [vk::DescriptorImageInfo::default()
+             .image_view(view)
+             .image_layout(layout)];
+@@ -1742,6 +1748,11 @@ impl Arrays {
+     /// The grants' lock is held, `element` is within `SAMPLED_ELEMENTS + fetch_elements`, and
+     /// `sampled.0` is either null (under `nullDescriptor`) or live in `sampled.1`.
+     unsafe fn write_fetched(&self, device: &ash::Device, element: u32, (view, layout): Sampled) {
++        // Publish the bit and descriptor under the same lock. Vacating writes the fallback view.
++        let mut occupancy = self.occupancy.as_ref().map(|bits| lock(bits));
++        if let Some(bits) = &mut occupancy {
++            bits.set(OCCUPANCY_FETCH_WORD_BASE, element - SAMPLED_ELEMENTS, view != self.null_sampled());
++        }
+         let info = [vk::DescriptorImageInfo::default()
+             .image_view(view)
+             .image_layout(layout)];
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index e6d8f79a8d151a48a9643730e4a2c9f5642c4423..feb1893862d96e110a181b1d063d73ca27af6e3b 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -460,7 +460,7 @@ pub(crate) const LEVEL_ELEMENTS: u32 = 65_536;
+ pub(crate) const LEVEL_RUN: u32 = 16;
+ 
+ /// Optional tail elements past `2 * TEXTURES` in set 1 for unswizzled `[[color(n)]]` fetches.
+-pub(crate) const FETCH_ELEMENTS: u32 = 4096;
++pub(crate) const FETCH_ELEMENTS: u32 = metal2vulkan::pipeline::FETCH_ELEMENTS;
+ 
+ /// The elements of set 2's second-plane array: one an index a texture's resource ID may hold, and
+ /// past them [`PLANE_FETCHES`].
+@@ -470,7 +470,7 @@ pub(crate) const PLANE_ELEMENTS: u32 = TEXTURES + PLANE_FETCHES;
+ /// an attachment over a surface's two planes reads its alpha plane in the attachment feedback
+ /// layout (`crate::texture`'s `PlaneFetch`): one a texture so read, for its life. The translator's
+ /// `DeviceProfile::second_planes` counts them against the device's limits.
+-pub(crate) const PLANE_FETCHES: u32 = 256;
++pub(crate) const PLANE_FETCHES: u32 = metal2vulkan::pipeline::PLANE_FETCHES;
+ 
+ /// The indices of each sampler array a resource ID reaches: 0, nil, and the consumer's grants, 1
+ /// to 3,999. 4000 is Vulkan's minimum `maxSamplerAllocationCount`, so every device can hold a
+diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+index 8c92a4fffc3c2366bbbb95afa9871b38c29f92a4..4a0d521edfabcfd8ec30b802bd19ee0f269b1244 100644
+--- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+@@ -123,6 +123,30 @@ fn every_later_write_of_set_1_and_set_2_goes_through_one_call() {
+     assert_eq!(calls, want, "each source and its calls");
+ }
+ 
++#[test]
++fn fetch_tail_bits_do_not_alias_planes_and_clear_on_release() {
++    use crate::arrays::Occupancy;
++    use crate::floor::{FETCH_ELEMENTS, PLANE_ELEMENTS, TEXTURES};
++    use metal2vulkan::pipeline::{
++        OCCUPANCY_FETCH_WORD_BASE as COLOR, OCCUPANCY_SECOND_PLANE_WORD_BASE as PLANE,
++    };
++    let mut bits = Occupancy::new();
++    assert_eq!(PLANE + PLANE_ELEMENTS / 32, COLOR);
++    for (base, index) in [
++        (PLANE, TEXTURES),
++        (PLANE, PLANE_ELEMENTS - 1),
++        (COLOR, 0),
++        (COLOR, FETCH_ELEMENTS - 1),
++    ] {
++        let at = u64::from(base + index / 32) * 4;
++        bits.set(base, index, true);
++        let value = (1u32 << (index % 32)).to_ne_bytes().to_vec();
++        assert_eq!(bits.take(), Some((at, value)));
++        bits.set(base, index, false);
++        assert_eq!(bits.take(), Some((at, vec![0; 4])));
++    }
++}
++
+ #[test]
+ fn occupancy_bitset_tracks_slots_and_keeps_element_zero_clear() {
+     use crate::arrays::Occupancy;
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 04144d7f07b58b2a3df84589bbdde2c07d10d63e..ef3120c83cbc974265babd5cdc2567e111b8168a 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2531;
++pub const SEMANTICS_VERSION: u32 = 2533;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2715;
++pub const RUNTIME_VERSION: u32 = 2716;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index b1c2d2d555dc686f305baf7dc369864d6752b06e..8ed8d12518be4ab6b7c1f7ab07103702c405304b 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -93,12 +93,12 @@ use crate::pipeline::lower_inputs::{ExtendedUnormColor, StorageImageClass};
+ use crate::pipeline::sym::{
+     ImageAccess, ImageDim, ImageHandleClass, PushField, SampledType, Stage, StorageFormatClass,
+ };
+-use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
++use crate::spirv::builder::constructs::{ArmEnd, ArmFn, Merged};
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::Value as SValue;
+ use crate::spirv::ir::{
+-    Constant, ConvOp, Dim, ImageOperands, ImageUsage, MemAccess, Type as SType,
++    BinOp, ConstBits, Constant, ConvOp, Dim, ImageOperands, ImageUsage, MemAccess, Type as SType,
+ };
+ 
+ use super::not_lowered;
+@@ -584,30 +584,90 @@ pub(crate) fn plane_alpha<'c>(
+     fb.vector_shuffle(texel, byte, &[0, 1, 2, 4])
+ }
+ 
++/// A scalar `u32` constant value `v`.
++fn u32_const(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<SValue> {
++    let u32_ = fb.module().ty(SType::Int {
++        width: 32,
++        signed: false,
++    })?;
++    let c = fb.module().constant(Constant::Scalar {
++        ty: u32_,
++        bits: ConstBits(u64::from(v)),
++    })?;
++    fb.module().const_value(c)
++}
++
++/// The set-1 fetch tail has its own live bits. Devices may allocate fewer than the
++/// maximum, including none. An index below the tail wraps to an out-of-range offset,
++/// which occupancy_live maps to a safe bitset read and rejects.
++fn fetched_element_live(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    element: SValue,
++) -> BResult<Option<SValue>> {
++    use crate::lower::texture::occupancy_live;
++    use crate::pipeline::{OCCUPANCY_FETCH_WORD_BASE, OCCUPANCY_SAMPLED_WORD_BASE};
++    let Some(regular) = occupancy_live(cx, fb, OCCUPANCY_SAMPLED_WORD_BASE, element)? else {
++        return Ok(None);
++    };
++    let start = u32_const(fb, 2 * crate::pipeline::link::IDENTITY_TEXTURES)?;
++    let offset = fb.binary(BinOp::ISub, element, start)?;
++    let tail = occupancy_live(cx, fb, OCCUPANCY_FETCH_WORD_BASE, offset)?
++        .expect("the regular lookup used the same occupancy binding");
++    Ok(Some(fb.binary(BinOp::LogicalOr, regular, tail)?))
++}
++
+ /// The second-plane array's element the consumer pushes for the color
+ /// (`PushField::FetchedPlane`, an `R8Unorm` image read with its byte in every lane),
+ /// fetched at level 0 of the calling fragment's own pixel.
+-fn pushed_alpha(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, color: u32) -> BResult<SValue> {
++fn pushed_alpha<'c>(
++    cx: &mut EmitCx<'c>,
++    fb: &mut FunctionBuilder<'_>,
++    color: u32,
++) -> BResult<SValue> {
+     let Some(planes) = cx.decl.families.texture.planes else {
+         return Err(cx.fail(format!(
+             "the second-plane array of fetched color {color} is not declared"
+         )));
+     };
+     let element = cx.push_field(fb, PushField::FetchedPlane { color })?;
+-    let base = fb.module().global_value(planes)?;
+-    let p = fb.access_chain(base, &[element])?;
+-    let img = fb.load(p, MemAccess::default())?;
+-    let coord = super::fetch::pixel(cx, fb, false)?;
+-    let u32_ = fb.module().ty(SType::Int {
+-        width: 32,
+-        signed: false,
+-    })?;
+-    let zero = fb.module().constant(Constant::Null { ty: u32_ })?;
+-    let ops = ImageOperands {
+-        lod: Some(fb.module().const_value(zero)?),
+-        ..ImageOperands::default()
++    let fetch_live = move |cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>| -> BResult<SValue> {
++        let base = fb.module().global_value(planes)?;
++        let p = fb.access_chain(base, &[element])?;
++        let img = fb.load(p, MemAccess::default())?;
++        let coord = super::fetch::pixel(cx, fb, false)?;
++        let u32_ = fb.module().ty(SType::Int {
++            width: 32,
++            signed: false,
++        })?;
++        let zero = fb.module().constant(Constant::Null { ty: u32_ })?;
++        let ops = ImageOperands {
++            lod: Some(fb.module().const_value(zero)?),
++            ..ImageOperands::default()
++        };
++        fb.fetch(img, coord, &ops)
+     };
+-    fb.fetch(img, coord, &ops)
++    if let Some(live) = crate::lower::texture::occupancy_live(
++        cx,
++        fb,
++        crate::pipeline::OCCUPANCY_SECOND_PLANE_WORD_BASE,
++        element,
++    )? {
++        let then: ArmFn<'_, EmitCx<'c>> =
++            Box::new(move |fb, cx| Ok(ArmEnd::FallThrough(vec![fetch_live(cx, fb)?])));
++        let zero: ArmFn<'_, EmitCx<'c>> = Box::new(|fb, _| {
++            let f32_ = fb.module().ty(SType::Float { width: 32 })?;
++            let vec4 = fb.module().ty(SType::Vector { elem: f32_, len: 4 })?;
++            let z = fb.module().constant(Constant::Null { ty: vec4 })?;
++            Ok(ArmEnd::FallThrough(vec![fb.module().const_value(z)?]))
++        });
++        let Merged(merged) = fb.if_(cx, live, then, Some(zero))?;
++        return match merged[..] {
++            [v] => Ok(v),
++            _ => Err(cx.fail("a guarded alpha fetch without its merged texel")),
++        };
++    }
++    fetch_live(cx, fb)
+ }
+ 
+ /// The texel of color `color`, as its element reads it: at the calling fragment's own texel, at
+@@ -648,8 +708,8 @@ pub(crate) fn input_texel<'c>(
+ /// part of the invocation's `FragCoord`, its own pixel, at its own `Layer` of an arrayed element, and
+ /// at its `SampleId` for a per-sample function, a signed-integer texel's bits as `uint`s. The
+ /// element is uniform over the draw.
+-fn pushed_texel(
+-    cx: &mut EmitCx<'_>,
++fn pushed_texel<'c>(
++    cx: &mut EmitCx<'c>,
+     fb: &mut FunctionBuilder<'_>,
+     color: u32,
+     class: ImageHandleClass,
+@@ -661,35 +721,63 @@ fn pushed_texel(
+     };
+     let texels = class.sampled_type;
+     let element = cx.push_field(fb, PushField::FetchedColor { color, texels })?;
+-    let base = fb.module().global_value(g)?;
+-    let p = fb.access_chain(base, &[element])?;
+-    let img = fb.load(p, MemAccess::default())?;
+-    let coord = super::fetch::pixel(cx, fb, class.arrayed)?;
+-    let ops = match super::fetch::sample(cx, fb)? {
+-        Some(sample) => ImageOperands {
+-            sample: Some(sample),
+-            ..ImageOperands::default()
+-        },
+-        None => {
+-            let u32_ = fb.module().ty(SType::Int {
+-                width: 32,
+-                signed: false,
+-            })?;
+-            let zero = fb.module().constant(Constant::Null { ty: u32_ })?;
+-            ImageOperands {
+-                lod: Some(fb.module().const_value(zero)?),
++    let fetch_live = move |cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>| -> BResult<SValue> {
++        let base = fb.module().global_value(g)?;
++        let p = fb.access_chain(base, &[element])?;
++        let img = fb.load(p, MemAccess::default())?;
++        let coord = super::fetch::pixel(cx, fb, class.arrayed)?;
++        let ops = match super::fetch::sample(cx, fb)? {
++            Some(sample) => ImageOperands {
++                sample: Some(sample),
+                 ..ImageOperands::default()
++            },
++            None => {
++                let u32_ = fb.module().ty(SType::Int {
++                    width: 32,
++                    signed: false,
++                })?;
++                let zero = fb.module().constant(Constant::Null { ty: u32_ })?;
++                ImageOperands {
++                    lod: Some(fb.module().const_value(zero)?),
++                    ..ImageOperands::default()
++                }
+             }
++        };
++        let texel = fb.fetch(img, coord, &ops)?;
++        if class.sampled_type != SampledType::Sint {
++            return Ok(texel);
+         }
++        let u32_ = fb.module().ty(SType::Int {
++            width: 32,
++            signed: false,
++        })?;
++        let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
++        fb.convert(ConvOp::Bitcast, texel, uvec4)
+     };
+-    let texel = fb.fetch(img, coord, &ops)?;
+-    if class.sampled_type != SampledType::Sint {
+-        return Ok(texel);
++    if let Some(live) = fetched_element_live(cx, fb, element)? {
++        let then: ArmFn<'_, EmitCx<'c>> =
++            Box::new(move |fb, cx| Ok(ArmEnd::FallThrough(vec![fetch_live(cx, fb)?])));
++        let zero: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
++            let elem = match class.sampled_type {
++                SampledType::Float => fb.module().ty(SType::Float { width: 32 })?,
++                SampledType::Uint | SampledType::Sint => fb.module().ty(SType::Int {
++                    width: 32,
++                    signed: false,
++                })?,
++                SampledType::Uint64 => fb.module().ty(SType::Int {
++                    width: 64,
++                    signed: false,
++                })?,
++            };
++            let vec4 = fb.module().ty(SType::Vector { elem, len: 4 })?;
++            let z = fb.module().constant(Constant::Null { ty: vec4 })?;
++            Ok(ArmEnd::FallThrough(vec![fb.module().const_value(z)?]))
++        });
++        let Merged(merged) = fb.if_(cx, live, then, Some(zero))?;
++        return match merged[..] {
++            [v] => Ok(v),
++            _ => Err(cx.fail("a guarded color fetch without its merged texel")),
++        };
+     }
+-    let u32_ = fb.module().ty(SType::Int {
+-        width: 32,
+-        signed: false,
+-    })?;
+-    let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
+-    fb.convert(ConvOp::Bitcast, texel, uvec4)
++    fetch_live(cx, fb)
+ }
+diff --git a/crates/metal2vulkan/src/lower/sampler/emit.rs b/crates/metal2vulkan/src/lower/sampler/emit.rs
+index 7d42739ded5b72f9354ad35d0a39443a0fde234b..54028323df045739066537853c90c616f122c052 100644
+--- a/crates/metal2vulkan/src/lower/sampler/emit.rs
++++ b/crates/metal2vulkan/src/lower/sampler/emit.rs
+@@ -1215,13 +1215,20 @@ fn pair_scaled(
+         PAIR_PIXEL,
+     )?;
+     let size_lanes = image.plane + u8::from(image.arrayed);
+-    let factor = cx.pixel_pair(fb, (key.texture, n, lanes, PAIR_FACTOR), |cx, fb| {
++    let make_factor = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>| {
+         let (img, _) = identity_image(cx, fb, key)?;
+         let zero = fb.u32_const(0)?;
+         let zero = fb.module().const_value(zero)?;
+         let size = fb.query(ImageQuery::SizeLod(zero), img)?;
+         pair_factor(fb, pixel, size, (lanes, size_lanes))
+-    })?;
++    };
++    // On devices without `nullDescriptor`, keep the descriptor load and size query inside
++    // `sampled_value`'s occupancy guard instead of hoisting them to the entry block.
++    let factor = if cx.decl.families.texture.occupancy.is_some() {
++        make_factor(cx, fb)?
++    } else {
++        cx.pixel_pair(fb, (key.texture, n, lanes, PAIR_FACTOR), make_factor)?
++    };
+     let centred = match s.position {
+         PixelPosition::Scaled => None,
+         PixelPosition::Texel => Some(pixel),
+diff --git a/crates/metal2vulkan/src/lower/sampler/planes.rs b/crates/metal2vulkan/src/lower/sampler/planes.rs
+index e25e5d2bc8ae455993be83e97fdc2b0b47d1e73c..33fbd8375117c57fc669751ad3a57f78dea233d5 100644
+--- a/crates/metal2vulkan/src/lower/sampler/planes.rs
++++ b/crates/metal2vulkan/src/lower/sampler/planes.rs
+@@ -10,16 +10,15 @@
+ //! (`planes::gathered`), exactly. The sampler's filters, address modes and border colour are its
+ //! word's (`metal::sampler::SamplerWord`), known for a constexpr sampler and read for any other. A
+ //! pixel fetch reads Metal's texel at the texel it fetches (`planes::texel`), exactly. A sample at
+-//! the fragment's implicit level computes Metal's value beside the device's and selects one
+-//! (`planes::chosen`), its derivatives in uniform control flow; a gather, a pixel fetch and a
+-//! sample at an explicit level or by gradients take no implicit derivative and compute Metal's
+-//! value only in a branch taken where the texture is held as its planes (`planes::branched`). A
+-//! bicubic sample of such a texture is refused at selection (`Feature::TwoPlaneBicubic`). An
+-//! `RGB10A8_2P_XR10` texture's alpha is its alpha plane's own sample at the site's coordinate with
+-//! its operands, its gather there, or its texel at a pixel fetch's: read beside the device's
+-//! sample at the fragment's implicit level (`planes::with_alpha`), else in a branch taken only for
+-//! that format (`planes::alpha_branched`). Its red, green and blue are its color plane's, decoded
+-//! as `BGR10_XR`'s (`lower::texture::extended_unorm`).
++//! the fragment's implicit level hoists its coordinate derivatives (scaled by any bias) in uniform
++//! control flow before branching (`planes::branched`), so every sample, gather and pixel fetch
++//! computes Metal's value and touches set 2 only in a branch taken where the texture is held as
++//! its planes (and occupied in set 2 under `!nullDescriptor`). A bicubic sample of such a texture
++//! is refused at selection (`Feature::TwoPlaneBicubic`). An `RGB10A8_2P_XR10` texture's alpha is
++//! its alpha plane's own sample at the site's coordinate with its operands, its gather there, or
++//! its texel at a pixel fetch's, always in a branch taken only for that format
++//! (`planes::alpha_branched`). Its red, green and blue are its color plane's, decoded as
++//! `BGR10_XR`'s (`lower::texture::extended_unorm`).
+ 
+ use crate::lower::emit::EmitCx;
+ use crate::lower::texture::planes::{self, Axis, Flag, SamplerFlags};
+@@ -28,17 +27,17 @@ use crate::metal::{SamplerAddressMode, SamplerBorderColor};
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::Value as SValue;
+-use crate::spirv::ir::{BinOp, ImageOperands};
++use crate::spirv::ir::{BinOp, DerivOp, ImageOperands};
+ 
+ use super::chroma::{bound, reaches, sampler_word, Word};
+ use super::emit::Parts;
+-use super::{CombinedImage, SampleOp, Sampling};
++use super::{BiasReach, CombinedImage, Lod, SampleOp, Sampling};
+ 
+ /// The device's sample or gather `native` (a `vec4` of `f32`) of sampling `s` of image `image`
+ /// through `parts` at `coord` with operands `ops`: the converted sample or Metal's gather where the
+ /// function converts its texture (module docs), else `native`; an `RGB10A8_2P_XR10` texel's alpha
+ /// its alpha plane's sample, or its alpha plane's gather for a gather of its alpha
+-/// (`planes::with_alpha`, `planes::alpha_branched`).
++/// (`planes::alpha_branched`).
+ pub(super) fn sampled(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+@@ -62,20 +61,31 @@ pub(super) fn sampled(
+     let Some(held) = planes::held(cx, fb, bound(s))? else {
+         return Ok(native);
+     };
+-    let access = (parts, sample, gather, native);
+-    let (coord, ops) = sample;
+-    // A sample at the fragment's implicit level takes the derivatives of its coordinate, which
+-    // need uniform control flow: both values are computed and one chosen, and an
+-    // `RGB10A8_2P_XR10` texture's alpha plane is sampled beside them at the site's coordinate with
+-    // its operands.
++    let (coord, mut ops) = sample;
++    // A sample at the fragment's implicit level takes coordinate derivatives in uniform control
++    // flow before branching on `held.test` / `held.alpha`, so no second-plane descriptor is
++    // loaded or sampled unless the texture is actually held as two planes (and occupied in set 2
++    // when `!nullDescriptor`).
+     if gather.is_none() && ops.lod.is_none() && ops.grad.is_none() {
+-        let chroma = planes::chroma_image(cx, fb, bound(s))?;
+-        let si = fb.sampled_image(chroma, parts.sampler)?;
+-        let plane = fb.sample(si, coord, None, false, &ops)?;
+-        let v = metal_value(cx, fb, &held, s, access)?;
+-        let v = planes::chosen(fb, &held, v, native)?;
+-        return planes::with_alpha(fb, &held, plane, v);
++        let mut dx = fb.derivative(DerivOp::DPdx, coord)?;
++        let mut dy = fb.derivative(DerivOp::DPdy, coord)?;
++        if let Some(bias) = ops.bias.take() {
++            let bias = match s.op {
++                SampleOp::Sample {
++                    lod:
++                        Lod::Implicit {
++                            reach: BiasReach::Metal,
++                            ..
++                        },
++                    ..
++                } => super::emit::metal_bias(fb, bias)?,
++                _ => bias,
++            };
++            (dx, dy) = super::emit::bias_gradients(fb, dx, dy, bias, 2)?;
++        }
++        ops.grad = Some((dx, dy));
+     }
++    let access = (parts, (coord, ops), gather, native);
+     let alpha = held.clone();
+     let v = planes::branched(cx, fb, held, native, move |cx, fb, held| {
+         metal_value(cx, fb, held, s, access)
+diff --git a/crates/metal2vulkan/src/lower/sampler/xr_srgb.rs b/crates/metal2vulkan/src/lower/sampler/xr_srgb.rs
+index 16922e35c247d86e99ec0bdff1c2993970839125..c1a3eecf96d4328601ba67c90ed5c708ad4238bd 100644
+--- a/crates/metal2vulkan/src/lower/sampler/xr_srgb.rs
++++ b/crates/metal2vulkan/src/lower/sampler/xr_srgb.rs
+@@ -360,20 +360,26 @@ pub(super) fn chosen<'c: 'd, 'd>(
+     }
+ }
+ 
+-/// The base level of texture slot `key.texture`, made once in the function's first block: its plane
+-/// size and that size's inverse (`vec2`s).
++/// The base level of texture slot `key.texture`: its plane size and that size's inverse (`vec2`s).
++/// Hoisted to the function's entry block when native `nullDescriptor` is available; emitted inside
++/// `sampled_value`'s occupancy guard otherwise.
+ fn base_size(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+     key: BindingKey,
+ ) -> BResult<(SValue, SValue)> {
+-    let parts = cx.extended_decode(fb, (key.texture, xr::BASE_SIZE, 2, 2), |cx, fb| {
++    let make = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>| {
+         let t = Tys::new(fb)?;
+         let (img, i) = super::emit::identity_image(cx, fb, key)?;
+         let none = u32s(fb, &t, 0)?;
+         let size = level_size(fb, &t, (img, i.combined()), none)?.0;
+         Ok(vec![size, inverse(fb, &t, size)?])
+-    })?;
++    };
++    let parts = if cx.decl.families.texture.occupancy.is_some() {
++        make(cx, fb)?
++    } else {
++        cx.extended_decode(fb, (key.texture, xr::BASE_SIZE, 2, 2), make)?
++    };
+     match parts[..] {
+         [size, inverse] => Ok((size, inverse)),
+         _ => Err(cx.fail("a slot's size without its inverse")),
+diff --git a/crates/metal2vulkan/src/lower/texture/emit.rs b/crates/metal2vulkan/src/lower/texture/emit.rs
+index 454f76542ab9c955d783a1272eadab8f9e0a74d8..e7958dfd08f955de0e1df8a5978831671e32b47a 100644
+--- a/crates/metal2vulkan/src/lower/texture/emit.rs
++++ b/crates/metal2vulkan/src/lower/texture/emit.rs
+@@ -850,6 +850,10 @@ pub(crate) fn occupancy_live(
+     let cap = match base_word {
+         crate::pipeline::OCCUPANCY_SAMPLED_WORD_BASE
+         | crate::pipeline::OCCUPANCY_STORAGE_WORD_BASE => 131_072u32,
++        crate::pipeline::OCCUPANCY_SECOND_PLANE_WORD_BASE => {
++            crate::pipeline::link::IDENTITY_TEXTURES + crate::pipeline::PLANE_FETCHES
++        }
++        crate::pipeline::OCCUPANCY_FETCH_WORD_BASE => crate::pipeline::FETCH_ELEMENTS,
+         _ => 65_536u32,
+     };
+     let limit = u32s(fb, 1, cap)?;
+@@ -2466,7 +2470,7 @@ fn query<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, q: &QueryOp) ->
+     query_live(cx, fb, q)
+ }
+ 
+-fn query_live(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, q: &QueryOp) -> BResult<SValue> {
++fn query_live<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, q: &QueryOp) -> BResult<SValue> {
+     // A size query at a level answers from the image's first level ([`level_extent`]): a storage
+     // slot's first level view, a sampled image's level 0.
+     let storage = decl_of(cx, &q.image).is_some_and(|d| d.usage == ImageUsage::Storage);
+@@ -2476,8 +2480,8 @@ fn query_live(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, q: &QueryOp) ->
+ 
+ /// The value of query `q` of image `img` of `decl` (a storage image's where `storage`, its first
+ /// level's view).
+-fn query_value(
+-    cx: &mut EmitCx<'_>,
++fn query_value<'c>(
++    cx: &mut EmitCx<'c>,
+     fb: &mut FunctionBuilder<'_>,
+     q: &QueryOp,
+     (decl, img, storage): (&ImageDecl, SValue, bool),
+@@ -2552,14 +2556,44 @@ fn query_value(
+                     }
+                     // A query of a storage image needs a sampled one (VUID-StandaloneSpirv-
+                     // OpImageQuerySizeLod-04659): the count is that of the sampled view at the
+-                    // same element.
++                    // same element. Under `!nullDescriptor`, `query()` only checked storage
++                    // occupancy, so guard the sampled array lookup with sampled occupancy too.
+                     ImageRef::Heap { group, handle } => {
+                         let planned = cx.plan.families.texture.heap.get(&group);
+                         let Some(levels) = planned.and_then(|h| h.levels) else {
+                             return Err(cx.fail("a heap storage image's level count is unplanned"));
+                         };
+-                        let element = heap_element_of(cx, fb, levels, handle, None)?;
+-                        fb.query(ImageQuery::Levels, element.img)?
++                        let h = cx.operand(fb, handle)?;
++                        let index = heap_element_index(cx, fb, h)?;
++                        if let Some(live) = occupancy_live(
++                            cx,
++                            fb,
++                            crate::pipeline::OCCUPANCY_SAMPLED_WORD_BASE,
++                            index,
++                        )? {
++                            let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
++                                let element =
++                                    heap_element_of(cx, fb, levels, handle, Some(index))?;
++                                let v = fb.query(ImageQuery::Levels, element.img)?;
++                                Ok(ArmEnd::FallThrough(vec![v]))
++                            });
++                            let zero: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
++                                let z = u32s(fb, 1, 0)?;
++                                Ok(ArmEnd::FallThrough(vec![z]))
++                            });
++                            let merged = fb.if_(cx, live, then, Some(zero))?.0;
++                            match merged[..] {
++                                [v] => v,
++                                _ => {
++                                    return Err(cx.fail(
++                                        "a guarded heap level query without its merged value",
++                                    ));
++                                }
++                            }
++                        } else {
++                            let element = heap_element_of(cx, fb, levels, handle, Some(index))?;
++                            fb.query(ImageQuery::Levels, element.img)?
++                        }
+                     }
+                 },
+                 false => fb.query(ImageQuery::Levels, img)?,
+diff --git a/crates/metal2vulkan/src/lower/texture/planes.rs b/crates/metal2vulkan/src/lower/texture/planes.rs
+index debf12d7280372fe9e90387fc517ce76abe079bf..9bd8443b4bc48925bd06eee7d5c71b5aa6937f66 100644
+--- a/crates/metal2vulkan/src/lower/texture/planes.rs
++++ b/crates/metal2vulkan/src/lower/texture/planes.rs
+@@ -514,13 +514,7 @@ pub(crate) fn held(
+     let matrix = fb.binary(BinOp::ShiftRightLogical, bits, shift)?;
+     let matrix = fb.binary(BinOp::BitwiseAnd, matrix, three)?;
+     let (test, alpha) = if cx.decl.families.texture.occupancy.is_some() {
+-        let element = match bound {
+-            Bound::Slot(index) => super::emit::identity_id(cx, fb, index)?.0,
+-            Bound::Handle(handle) => {
+-                let h = cx.operand(fb, handle)?;
+-                super::emit::heap_element_index(cx, fb, h)?
+-            }
+-        };
++        let element = plane_element(cx, fb, bound)?;
+         let live = super::emit::occupancy_live(
+             cx,
+             fb,
+@@ -592,8 +586,30 @@ const _: () = assert!(
+         && TextureWord::YCBCR_MATRIX << (HANDLE_WORD_SHIFT - 13) == 0b11 << HANDLE_MATRIX_SHIFT
+ );
+ 
++/// The element index in set 2 (`0..IDENTITY_TEXTURES`) for `bound`: a slot's low word masked to
++/// its 16-bit texture index (stripping both `second_resource_id`'s `+65_536` shadow/feedback
++/// offset and `in_place_word`'s high flag/color bits), or a handle's element index.
++fn plane_element(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    bound: Bound,
++) -> BResult<SValue> {
++    match bound {
++        Bound::Slot(index) => {
++            let (low, _) = super::emit::identity_id(cx, fb, index)?;
++            let mask = ku(fb, crate::pipeline::link::IDENTITY_TEXTURES - 1)?;
++            fb.binary(BinOp::BitwiseAnd, low, mask)
++        }
++        Bound::Handle(handle) => {
++            let h = cx.operand(fb, handle)?;
++            super::emit::heap_element_index(cx, fb, h)
++        }
++    }
++}
++
+ /// The chroma plane of the texture bound at `bound`: the second-plane array's element at the
+-/// index its luma plane's element is read at, a slot's resource ID's index or a handle's element.
++/// index its luma plane's element is read at, a slot's masked resource ID index or a handle's
++/// element.
+ pub(crate) fn chroma_image(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+@@ -603,20 +619,10 @@ pub(crate) fn chroma_image(
+         return Err(cx.fail("the second-plane array is not declared"));
+     };
+     let base = fb.module().global_value(planes)?;
++    let element = plane_element(cx, fb, bound)?;
+     let p = match bound {
+-        Bound::Slot(index) => {
+-            let Some(slot) = cx.plan.families.texture.slots.get(&index).map(|s| s.slot) else {
+-                return Err(cx.fail(format!("texture slot {index} is not planned")));
+-            };
+-            let id = cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))?;
+-            let element = fb.composite_extract(id, &[0])?;
+-            fb.access_chain(base, &[element])?
+-        }
+-        Bound::Handle(handle) => {
+-            let h = cx.operand(fb, handle)?;
+-            let element = super::emit::heap_element_index(cx, fb, h)?;
+-            fb.access_chain_non_uniform(base, element)?
+-        }
++        Bound::Slot(_) => fb.access_chain(base, &[element])?,
++        Bound::Handle(_) => fb.access_chain_non_uniform(base, element)?,
+     };
+     fb.load(p, MemAccess::default())
+ }
+@@ -1589,41 +1595,10 @@ pub(crate) fn branched<'a, 'c>(
+     }
+ }
+ 
+-/// `converted` (a `vec4`) where `held`'s test holds, else `native`: for a sample at the
+-/// fragment's implicit level, whose derivatives need both computed in uniform control flow.
+-pub(crate) fn chosen(
+-    fb: &mut FunctionBuilder<'_>,
+-    held: &Held,
+-    converted: SValue,
+-    native: SValue,
+-) -> BResult<SValue> {
+-    let test = splat(fb, held.test, 4)?;
+-    fb.select(test, converted, native)
+-}
+-
+-/// `v` (a `vec4` of `f32`) with its alpha the second plane's `plane` (the plane's `vec4`, its
+-/// byte's value in every lane) where `held`'s texture is `RGB10A8_2P_XR10`, else `v`: Metal reads
+-/// that format's alpha from its alpha plane, a byte over 255, and its red, green and blue from
+-/// its color plane, which `extended_unorm` decodes and whose alpha lane it leaves for this. For a
+-/// sample at the fragment's implicit level, whose alpha plane's sample is taken in uniform control
+-/// flow ([`chosen`]); an access that takes no implicit derivative reads the plane in a branch
+-/// ([`alpha_branched`]).
+-pub(crate) fn with_alpha(
+-    fb: &mut FunctionBuilder<'_>,
+-    held: &Held,
+-    plane: SValue,
+-    v: SValue,
+-) -> BResult<SValue> {
+-    let alpha = fb.vector_shuffle(v, plane, &[0, 1, 2, 4])?;
+-    let test = splat(fb, held.alpha, 4)?;
+-    fb.select(test, alpha, v)
+-}
+-
+ /// `v` (a `vec4` of `f32`) where `held`'s texture is not `RGB10A8_2P_XR10`; where it is, in a
+ /// branch taken only there, `v` with its alpha its alpha plane's read that `plane` makes (the
+ /// plane's `vec4`, its byte's value in every lane), or, for a gather of its alpha (`gather`),
+-/// that plane's gather itself ([`with_alpha`]). For an access that takes no implicit derivative,
+-/// so a texture of another format runs no read of a second plane.
++/// that plane's gather itself. A texture of another format runs no read of a second plane.
+ pub(crate) fn alpha_branched<'a, 'c>(
+     cx: &mut EmitCx<'c>,
+     fb: &mut FunctionBuilder<'_>,
+diff --git a/crates/metal2vulkan/src/lower/texture/rows.rs b/crates/metal2vulkan/src/lower/texture/rows.rs
+index 991cf07adc357a55fb34adc97156d7a22b987983..32bbf5a910a41cbd9ed281cd0779546e2d75219d 100644
+--- a/crates/metal2vulkan/src/lower/texture/rows.rs
++++ b/crates/metal2vulkan/src/lower/texture/rows.rs
+@@ -51,8 +51,8 @@ use crate::spirv::ir::{
+ };
+ 
+ use super::emit::{
+-    coordinate, from_image, heap_element_index, identity_id, level_extent, out_of_bounds_texel,
+-    saturated, to_image, u32s, vec, with_word, HeapFlags,
++    coordinate, from_image, heap_element_index, identity_id, level_extent, occupancy_live,
++    out_of_bounds_texel, saturated, to_image, u32s, vec, with_word, zero_of_demote, HeapFlags,
+ };
+ use super::{ImageDecl, ImageRef, QueryKind, TexelClass, TexelConv, TextureStrategy};
+ 
+@@ -451,24 +451,48 @@ pub(super) fn emit(
+                     }
+                     _ => inb,
+                 };
+-                let img = element_image(cx, fb, (image, class, storage), element)?;
+-                let texel = match storage {
+-                    true => {
+-                        let mem = memory(cx, fb, read.coherent)?;
+-                        fb.read(img, index, &ImageOperands::default(), mem)?
+-                    }
+-                    false => fb.fetch(img, index, &ImageOperands::default())?,
++                let read_live = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>| {
++                    let img = element_image(cx, fb, (image, class, storage), element)?;
++                    let texel = match storage {
++                        true => {
++                            let mem = memory(cx, fb, read.coherent)?;
++                            fb.read(img, index, &ImageOperands::default(), mem)?
++                        }
++                        false => fb.fetch(img, index, &ImageOperands::default())?,
++                    };
++                    let flagged = match (image, cx.plan.families.access.heap_alpha) {
++                        (ImageRef::Heap { handle, .. }, true) => {
++                            Some(HeapFlags(cx.operand(fb, handle)?))
++                        }
++                        _ => None,
++                    };
++                    let oob = out_of_bounds_texel(cx, fb, &decl, &image, true, flagged)?;
++                    let texel = fb.select(inb, texel, oob)?;
++                    let texel = from_image(fb, &decl, read.texel, texel)?;
++                    with_word(cx, fb, &read.result, texel, None)
++                };
++                let base_word = match storage {
++                    true => crate::pipeline::OCCUPANCY_STORAGE_TEXEL_WORD_BASE,
++                    false => crate::pipeline::OCCUPANCY_UNIFORM_TEXEL_WORD_BASE,
+                 };
+-                let flagged = match (image, cx.plan.families.access.heap_alpha) {
+-                    (ImageRef::Heap { handle, .. }, true) => {
+-                        Some(HeapFlags(cx.operand(fb, handle)?))
++                let texel = if let Some(live) = occupancy_live(cx, fb, base_word, element)? {
++                    let then: ArmFn<'_, EmitCx<'_>> =
++                        Box::new(move |fb, cx| Ok(ArmEnd::FallThrough(vec![read_live(cx, fb)?])));
++                    let zero: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
++                        Ok(ArmEnd::FallThrough(vec![zero_of_demote(
++                            cx,
++                            fb,
++                            &read.result,
++                        )?]))
++                    });
++                    let Merged(merged) = fb.if_(cx, live, then, Some(zero))?;
++                    match merged[..] {
++                        [v] => v,
++                        _ => return Err(cx.fail("a guarded rows read without its merged texel")),
+                     }
+-                    _ => None,
++                } else {
++                    read_live(cx, fb)?
+                 };
+-                let oob = out_of_bounds_texel(cx, fb, &decl, &image, true, flagged)?;
+-                let texel = fb.select(inb, texel, oob)?;
+-                let texel = from_image(fb, &decl, read.texel, texel)?;
+-                let texel = with_word(cx, fb, &read.result, texel, None)?;
+                 Ok(ArmEnd::FallThrough(vec![texel]))
+             }
+             TextureStrategy::Write(w) => {
+@@ -478,12 +502,22 @@ pub(super) fn emit(
+                 let texel = to_image(fb, &decl, (w.texel, w.half_up), v)?;
+                 let texel = saturated(cx, fb, &decl, (w.saturate, w.texel), texel)?;
+                 let mem = memory(cx, fb, w.coherent)?;
+-                let img = element_image(cx, fb, (image, class, true), element)?;
+-                let then: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                let cond = if let Some(live) = occupancy_live(
++                    cx,
++                    fb,
++                    crate::pipeline::OCCUPANCY_STORAGE_TEXEL_WORD_BASE,
++                    element,
++                )? {
++                    fb.binary(BinOp::LogicalAnd, inb, live)?
++                } else {
++                    inb
++                };
++                let then: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
++                    let img = element_image(cx, fb, (image, class, true), element)?;
+                     fb.write(img, index, texel, &ImageOperands::default(), mem)?;
+                     Ok(ArmEnd::FallThrough(Vec::new()))
+                 });
+-                fb.if_(&mut (), inb, then, None)?;
++                fb.if_(cx, cond, then, None)?;
+                 Ok(ArmEnd::FallThrough(Vec::new()))
+             }
+             _ => Err(crate::spirv::error::BuildError::Type(
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+index 9651b72f8ec3e9cc466fbd6ea4238d16ee15ee72..8722b85a555800961637b760a65597c603d85971 100644
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -884,7 +884,7 @@ const _: () = assert!(IDENTITY_TEXTURES.is_power_of_two());
+ /// sampled-image array's textures and second elements, the uniform texel buffers, which count as
+ /// sampled images, and the second planes, [`IDENTITY_TEXTURES`] each, and 256 elements more, which
+ /// a consumer's second-plane array may hold past the textures' for elements of its own.
+-pub(crate) const SECOND_PLANE_SAMPLED_IMAGES: u32 = 4 * IDENTITY_TEXTURES + 256;
++pub(crate) const SECOND_PLANE_SAMPLED_IMAGES: u32 = 4 * IDENTITY_TEXTURES + PLANE_FETCHES;
+ 
+ /// Set 1's storage images: the storage-image array's textures and the level elements past them, and
+ /// the storage texel buffers, which count as storage images, [`IDENTITY_TEXTURES`] each.
+@@ -988,8 +988,16 @@ pub const OCCUPANCY_STORAGE_WORD_BASE: u32 = 4096;
+ pub const OCCUPANCY_UNIFORM_TEXEL_WORD_BASE: u32 = 8192;
+ /// Base `u32` word offset in the occupancy buffer for set 1 binding 6 (`STORAGE_TEXEL_BUFFER`, 65,536 bits).
+ pub const OCCUPANCY_STORAGE_TEXEL_WORD_BASE: u32 = 10240;
+-/// Base `u32` word offset in the occupancy buffer for set 2 binding 0 (`SECOND_PLANE`, 65,536 bits).
++/// Base word for set 2, including its contiguous alpha-fetch tail.
+ pub const OCCUPANCY_SECOND_PLANE_WORD_BASE: u32 = 12288;
++/// Extra feedback-loop slots of set 2.
++pub const PLANE_FETCHES: u32 = 256;
++/// Maximum number of unswizzled fetch slots after the two sampled arrays of set 1.
++pub const FETCH_ELEMENTS: u32 = 4096;
++/// Live unswizzled fetches follow set 2's bits. Bit zero here is the first tail slot.
++pub const OCCUPANCY_FETCH_WORD_BASE: u32 =
++    OCCUPANCY_SECOND_PLANE_WORD_BASE + (IDENTITY_TEXTURES + PLANE_FETCHES) / 32;
++const _: () = assert!(OCCUPANCY_FETCH_WORD_BASE + FETCH_ELEMENTS.div_ceil(32) <= OCCUPANCY_WORDS);
+ /// Total `u32` words in the occupancy bitset buffer (64 KiB).
+ pub const OCCUPANCY_WORDS: u32 = 16384;
+ 
+diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
+index ff7343e5cd29b99b3981a394e65f7a21d5a76081..01cfdef95cf4f4d139638d8c2c2f43284d90fde4 100644
+--- a/crates/metal2vulkan/src/pipeline/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/mod.rs
+@@ -127,7 +127,8 @@ pub use layout::{
+     BindingSource, DescriptorBinding, DescriptorSetLayout, PipelineLayout, PushConstantRange,
+ };
+ pub use link::{
+-    heap_unused_while_pending, in_place_word, INPUT_ATTACHMENT_SET, IN_PLACE, IN_PLACE_COLORS,
++    heap_unused_while_pending, in_place_word, FETCH_ELEMENTS, INPUT_ATTACHMENT_SET, IN_PLACE,
++    IN_PLACE_COLORS, OCCUPANCY_FETCH_WORD_BASE, PLANE_FETCHES,
+     IN_PLACE_COLOR_SHIFT, OCCUPANCY_BINDING, OCCUPANCY_SAMPLED_WORD_BASE,
+     OCCUPANCY_SECOND_PLANE_WORD_BASE, OCCUPANCY_STORAGE_TEXEL_WORD_BASE,
+     OCCUPANCY_STORAGE_WORD_BASE, OCCUPANCY_UNIFORM_TEXEL_WORD_BASE, OCCUPANCY_WORDS,
+diff --git a/crates/metal2vulkan/src/spirv/interp/sched.rs b/crates/metal2vulkan/src/spirv/interp/sched.rs
+index 9625e65526b1412e184019c22e8075bf9118e375..aa80bd7637589ec4020ba980da1e465bed5aa178 100644
+--- a/crates/metal2vulkan/src/spirv/interp/sched.rs
++++ b/crates/metal2vulkan/src/spirv/interp/sched.rs
+@@ -1162,9 +1162,23 @@ fn synthesize_occupancy(slot: ResourceSlot, images: &[super::Image]) -> super::B
+             ResourceKind::Heap(HandleClass::SecondPlane(_)) => OCCUPANCY_SECOND_PLANE_WORD_BASE,
+             _ => continue,
+         };
+-        let idx = (base + (img.element >> 5)) as usize;
++        let n = crate::pipeline::link::IDENTITY_TEXTURES;
++        let (base, element) = match base {
++            OCCUPANCY_SAMPLED_WORD_BASE if img.element >= 2 * n => {
++                let offset = img.element - 2 * n;
++                if offset >= crate::pipeline::FETCH_ELEMENTS {
++                    continue;
++                }
++                (crate::pipeline::OCCUPANCY_FETCH_WORD_BASE, offset)
++            }
++            OCCUPANCY_SECOND_PLANE_WORD_BASE if img.element >= n + crate::pipeline::PLANE_FETCHES => {
++                continue;
++            }
++            _ => (base, img.element),
++        };
++        let idx = (base + (element >> 5)) as usize;
+         if let Some(word) = words.get_mut(idx) {
+-            *word |= 1u32 << (img.element & 31);
++            *word |= 1u32 << (element & 31);
+         }
+     }
+     let bytes = words.into_iter().flat_map(u32::to_le_bytes).collect();
+diff --git a/crates/metal2vulkan/src/tests/engine_heap_levels.rs b/crates/metal2vulkan/src/tests/engine_heap_levels.rs
+index 86ac10626509dbdac7aff496a4d8883c89ae63bc..632aaf7555425ed2f64a1b280cf3f0c0eb90bc7f 100644
+--- a/crates/metal2vulkan/src/tests/engine_heap_levels.rs
++++ b/crates/metal2vulkan/src/tests/engine_heap_levels.rs
+@@ -408,3 +408,133 @@ fn a_nested_structs_member_access_decides_its_level_count() {
+         }
+     }
+ }
++
++/// Under `!nullDescriptor`, a heap `read_write` texture's `get_num_mip_levels()` queries the
++/// sampled array at the handle's element and must check `OCCUPANCY_SAMPLED_WORD_BASE` before
++/// touching it: when the storage view is occupied (`OCCUPANCY_STORAGE_WORD_BASE` bit = 1) while
++/// the sampled view is vacant (`OCCUPANCY_SAMPLED_WORD_BASE` bit = 0), the query must return 0
++/// instead of querying the unoccupied sampled/NullFallback descriptor.
++#[test]
++fn heap_storage_level_query_guards_sampled_occupancy_without_null_descriptor() {
++    use crate::pipeline::{
++        OCCUPANCY_SAMPLED_WORD_BASE, OCCUPANCY_STORAGE_WORD_BASE, OCCUPANCY_WORDS,
++    };
++
++    let Some(bc) = kernels() else {
++        return;
++    };
++    let word = TextureWord::of(PixelFormat::R32Uint, TextureSwizzleChannels::DEFAULT)
++        .expect("a word")
++        .0;
++    let args = (u64::from(ELEMENT) | u64::from(word) << 32)
++        .to_le_bytes()
++        .to_vec();
++    let out = vec![0xA5; 4 * THREADS as usize + 4];
++
++    let mut checked = 0;
++    for (stem, p) in identity_profiles() {
++        if p.fields().descriptors.null_descriptor {
++            continue;
++        }
++        let what = format!("{stem}: heap_levels !nullDescriptor");
++        let (a, plan, module) =
++            compile_kept(&bc, "heap_levels", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
++        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
++        let linked = link(&[&a], &LinkInputs::standalone(), &p).unwrap_or_else(|e| panic!("{e}"));
++        let occ_slot = linked
++            .table
++            .bindings
++            .keys()
++            .copied()
++            .find(|k| k.kind == ResourceKind::Heap(HandleClass::Occupancy))
++            .expect("occupancy binding on !nullDescriptor");
++
++        let mut images = Vec::new();
++        for key in linked.table.bindings.keys() {
++            let ResourceKind::Heap(HandleClass::Image(c)) = key.kind else {
++                continue;
++            };
++            // Storage view at ELEMENT is live; sampled slot at ELEMENT holds a non-zero decoy
++            // (7 levels) simulating an unoccupied NullFallback stand-in. Fill 0..=ELEMENT+1 so
++            // the interpreter's descriptor array is dense.
++            let levels = match c.access {
++                ImageAccess::Sampled => 7,
++                ImageAccess::Storage => 1,
++            };
++            images.extend((0..=ELEMENT + 1).map(|e| {
++                let lv = if e == ELEMENT { levels } else { 1 };
++                Image::new(*key, [16, 16, 1], 2, lv, 1).at_element(e)
++            }));
++        }
++
++        // Storage occupied at ELEMENT, sampled VACANT at ELEMENT -> must return 0.
++        let mut occ_words = vec![0u32; OCCUPANCY_WORDS as usize];
++        occ_words[(OCCUPANCY_STORAGE_WORD_BASE + (ELEMENT >> 5)) as usize] |= 1u32 << (ELEMENT & 31);
++        let occ_bytes: Vec<u8> = occ_words.into_iter().flat_map(u32::to_le_bytes).collect();
++        let res = Resources {
++            buffers: vec![
++                Buffer {
++                    slot: None,
++                    address: Some(ARGS),
++                    bytes: args.clone(),
++                },
++                Buffer {
++                    slot: None,
++                    address: Some(OUT),
++                    bytes: out.clone(),
++                },
++                Buffer {
++                    slot: Some(occ_slot),
++                    address: None,
++                    bytes: occ_bytes,
++                },
++            ],
++            push: push(&plan, &what, [(ARGS, args.len()), (OUT, out.len())]),
++            spec: BTreeMap::from(crate::pipeline::threadgroup_constants([THREADS, 1, 1])),
++        };
++        let (got, _) = run_with_images(&module, &Config::default(), res, images.clone())
++            .unwrap_or_else(|e| panic!("{what}: vacant sampled: {e}"));
++        let mut expect: Vec<u8> = (0..THREADS).flat_map(|_| 0u32.to_le_bytes()).collect();
++        expect.extend_from_slice(&[0xA5; 4]);
++        assert_eq!(
++            got.buffers[1], expect,
++            "{what}: vacant sampled view must return 0 instead of querying NullFallback"
++        );
++
++        // With BOTH storage and sampled occupied at ELEMENT -> returns 7.
++        let mut both_words = vec![0u32; OCCUPANCY_WORDS as usize];
++        both_words[(OCCUPANCY_STORAGE_WORD_BASE + (ELEMENT >> 5)) as usize] |=
++            1u32 << (ELEMENT & 31);
++        both_words[(OCCUPANCY_SAMPLED_WORD_BASE + (ELEMENT >> 5)) as usize] |=
++            1u32 << (ELEMENT & 31);
++        let both_bytes: Vec<u8> = both_words.into_iter().flat_map(u32::to_le_bytes).collect();
++        let res = Resources {
++            buffers: vec![
++                Buffer {
++                    slot: None,
++                    address: Some(ARGS),
++                    bytes: args.clone(),
++                },
++                Buffer {
++                    slot: None,
++                    address: Some(OUT),
++                    bytes: out.clone(),
++                },
++                Buffer {
++                    slot: Some(occ_slot),
++                    address: None,
++                    bytes: both_bytes,
++                },
++            ],
++            push: push(&plan, &what, [(ARGS, args.len()), (OUT, out.len())]),
++            spec: BTreeMap::from(crate::pipeline::threadgroup_constants([THREADS, 1, 1])),
++        };
++        let (got, _) = run_with_images(&module, &Config::default(), res, images)
++            .unwrap_or_else(|e| panic!("{what}: both live: {e}"));
++        let mut expect: Vec<u8> = (0..THREADS).flat_map(|_| 7u32.to_le_bytes()).collect();
++        expect.extend_from_slice(&[0xA5; 4]);
++        assert_eq!(got.buffers[1], expect, "{what}: live sampled view");
++        checked += 1;
++    }
++    assert!(checked > 0, "expected at least one !nullDescriptor identity profile");
++}
+diff --git a/crates/metal2vulkan/src/tests/engine_identity.rs b/crates/metal2vulkan/src/tests/engine_identity.rs
+index ba6cd6505e983826794a429fee2bf7b16fd412f7..1c5712edba34b6605aa4a2c5dfb322cea5e5d2c7 100644
+--- a/crates/metal2vulkan/src/tests/engine_identity.rs
++++ b/crates/metal2vulkan/src/tests/engine_identity.rs
+@@ -5187,3 +5187,224 @@ fn occupancy_guards_nil_unowned_and_freed_slots_without_null_descriptor() {
+         );
+     }
+ }
++
++/// Without `nullDescriptor`, entry-block hoisting (`pair_scaled`, `xr_srgb::base_size`), pushed
++/// color/alpha fetches (`[[color(n)]]`), and `texture_rows` texel-buffer reads must never load or
++/// query/fetch a descriptor outside an occupancy guard.
++#[test]
++fn occupancy_guards_entry_hoisted_queries_color_fetches_and_texture_rows() {
++    use super::engine_identity_contain::insts;
++    use super::engine_mesh::fixture;
++    use crate::lower::select::LowerInputs;
++    use crate::pipeline::lower_inputs::ExtendedUnormColor;
++    use crate::pipeline::testing::{compile_with, link_standalone};
++    use std::collections::BTreeSet;
++
++    const FUNCTION: u32 = 54;
++    const FUNCTION_END: u32 = 56;
++    const DECORATE: u32 = 71;
++    const DESCRIPTOR_SET: u32 = 34;
++    const ACCESS_CHAIN: u32 = 65;
++    const IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
++    const LOAD: u32 = 61;
++    const IMAGE_FETCH: u32 = 95;
++    const IMAGE_READ: u32 = 98;
++    const IMAGE_QUERY_SIZE_LOD: u32 = 103;
++    const LABEL: u32 = 248;
++    const BRANCH_CONDITIONAL: u32 = 250;
++
++    /// Returns true if the entry block (first block of the entry function, before any conditional
++    /// branch) contains any `OpImageQuerySizeLod`, `OpImageFetch`, `OpImageRead`, or `OpLoad` of a
++    /// descriptor from set 1 or set 2 image/texel arrays (binding 0, 1, 5, 6 of set 1 or binding
++    /// 0 of set 2).
++    fn entry_block_touches_image_descriptor(words: &[u32]) -> bool {
++        const BINDING: u32 = 33;
++        let mut set_of = std::collections::BTreeMap::new();
++        let mut binding_of = std::collections::BTreeMap::new();
++        for (op, i) in insts(words) {
++            if op == DECORATE && i.len() >= 4 {
++                if i[2] == DESCRIPTOR_SET {
++                    set_of.insert(i[1], i[3]);
++                } else if i[2] == BINDING {
++                    binding_of.insert(i[1], i[3]);
++                }
++            }
++        }
++        let mut img_vars: BTreeSet<u32> = set_of
++            .iter()
++            .filter(|&(&id, &set)| {
++                let b = binding_of.get(&id).copied();
++                (set == 1 && matches!(b, Some(0 | 1 | 5 | 6))) || (set == 2 && b == Some(0))
++            })
++            .map(|(&id, _)| id)
++            .collect();
++        // Check entry block of every function (specifically the entry point; helper functions are
++        // only called from inside guarded arms).
++        let mut entry_fn = None;
++        for (op, i) in insts(words) {
++            if op == 15 && i.len() >= 3 {
++                // OpEntryPoint
++                entry_fn = Some(i[2]);
++            }
++        }
++        let mut in_entry_fn = false;
++        let mut in_entry_block = false;
++        let mut seen_label = false;
++        for (op, i) in insts(words) {
++            match op {
++                FUNCTION => {
++                    in_entry_fn = Some(i[2]) == entry_fn;
++                    in_entry_block = false;
++                    seen_label = false;
++                }
++                FUNCTION_END => {
++                    in_entry_fn = false;
++                    in_entry_block = false;
++                }
++                LABEL if in_entry_fn && !seen_label => {
++                    seen_label = true;
++                    in_entry_block = true;
++                }
++                BRANCH_CONDITIONAL if in_entry_block => {
++                    in_entry_block = false;
++                }
++                ACCESS_CHAIN | IN_BOUNDS_ACCESS_CHAIN if img_vars.contains(&i[3]) => {
++                    img_vars.insert(i[2]);
++                }
++                LOAD if in_entry_block && img_vars.contains(&i[3]) => return true,
++                IMAGE_QUERY_SIZE_LOD | IMAGE_FETCH | IMAGE_READ if in_entry_block => return true,
++                _ => {}
++            }
++        }
++        false
++    }
++
++    let no_null = profile("moltenvk-m3").expect("moltenvk-m3");
++    assert!(!no_null.fields().descriptors.null_descriptor);
++
++    // 1. Runtime sampler pixel-scaling (`pair_scaled`) and `xr_srgb::base_size` must not hoist
++    //    `identity_image` + `OpImageQuerySizeLod` to the entry block under `!nullDescriptor`.
++    if let Some(bc) = fixture("fpv_swizzled_reads") {
++        let a = compile_with(&bc, "fpv_swz_sample", &no_null, &LowerInputs::new())
++            .expect("compile fpv_swz_sample");
++        link_and_validate(&a, &no_null).expect("validate fpv_swz_sample");
++        let (_, words) = link_standalone(&a, &no_null).expect("link fpv_swz_sample");
++        assert!(
++            !entry_block_touches_image_descriptor(&words),
++            "pair_scaled hoisted image descriptor load/size query into entry block without occupancy guard"
++        );
++
++        let mut xr = LowerInputs::new();
++        xr.xr_srgb_slots.insert(SlotRef {
++            stage: Stage::Kernel,
++            class: SlotClass::Texture,
++            index: 0,
++        });
++        let a = compile_with(&bc, "fpv_swz_sample", &no_null, &xr).expect("compile xr_srgb");
++        link_and_validate(&a, &no_null).expect("validate xr_srgb");
++        let (_, words) = link_standalone(&a, &no_null).expect("link xr_srgb");
++        assert!(
++            !entry_block_touches_image_descriptor(&words),
++            "xr_srgb::base_size hoisted image descriptor load/size query into entry block without occupancy guard"
++        );
++
++        // 2. `texture_rows` reads must bind occupancy and guard texel-buffer fetches.
++        let mut rows = LowerInputs::new();
++        rows.texture_rows = true;
++        let a = compile_with(&bc, "fpv_swz_read", &no_null, &rows).expect("compile rows");
++        link_and_validate(&a, &no_null).expect("validate rows");
++        let linked = link(&[&a], &LinkInputs::standalone(), &no_null).expect("link rows");
++        assert!(
++            linked
++                .table
++                .bindings
++                .keys()
++                .any(|s| s.kind == ResourceKind::Heap(HandleClass::Occupancy)),
++            "rows shader on !nullDescriptor must bind occupancy"
++        );
++        let (_, words) = link_standalone(&a, &no_null).expect("link standalone rows");
++        assert!(
++            !entry_block_touches_image_descriptor(&words),
++            "rows shader touched image descriptor in entry block without occupancy guard"
++        );
++        // Verify the rows arm checks `OCCUPANCY_UNIFORM_TEXEL_WORD_BASE` (8192).
++        const CONSTANT: u32 = 43;
++        assert!(
++            insts(&words).any(|(op, i)| op == CONSTANT
++                && i.len() == 4
++                && i[3] == crate::pipeline::OCCUPANCY_UNIFORM_TEXEL_WORD_BASE),
++            "rows read on !nullDescriptor must check OCCUPANCY_UNIFORM_TEXEL_WORD_BASE"
++        );
++    } else {
++        panic!("expected fpv_swizzled_reads fixture");
++    }
++
++    // 3. Pushed color/alpha fetches (`[[color(0)]]`) must bind occupancy and never fetch in the
++    //    entry block under `!nullDescriptor`.
++    if let Some(bc) = fixture("fragment_fetch") {
++        let a = compile_with(&bc, "fetch_blend", &no_null, &LowerInputs::new())
++            .expect("compile fetch_blend");
++        link_and_validate(&a, &no_null).expect("validate fetch_blend");
++        let linked = link(&[&a], &LinkInputs::standalone(), &no_null).expect("link fetch_blend");
++        assert!(
++            linked
++                .table
++                .bindings
++                .keys()
++                .any(|s| s.kind == ResourceKind::Heap(HandleClass::Occupancy)),
++            "pushed color fetch on !nullDescriptor must bind occupancy"
++        );
++        let (_, words) = link_standalone(&a, &no_null).expect("link standalone fetch_blend");
++        assert!(
++            !entry_block_touches_image_descriptor(&words),
++            "pushed_texel fetched in entry block without occupancy guard"
++        );
++
++        const CONSTANT: u32 = 43;
++        for value in [
++            crate::pipeline::OCCUPANCY_FETCH_WORD_BASE,
++            crate::pipeline::FETCH_ELEMENTS,
++        ] {
++            assert!(
++                insts(&words).any(|(op, i)| op == CONSTANT && i.len() == 4 && i[3] == value),
++                "missing fetch tail bound or occupancy base {value}"
++            );
++        }
++
++        // With `RGB10A8_2P_XR10` (`pushed_alpha`) on a `!nullDescriptor` profile with
++        // `AttachmentFeedbackLoopLayout`:
++        let mut desc =
++            crate::pipeline::testing::description("amd-780m-radv").expect("amd-780m-radv");
++        desc.features
++            .remove(&crate::device::requirements::VkFeature::NullDescriptor);
++        let no_null_loop = crate::device::Device::from_queries(desc)
++            .expect("profile without nullDescriptor")
++            .profile()
++            .clone();
++        let mut xr_alpha = LowerInputs::new();
++        xr_alpha
++            .extended_unorm_colors
++            .insert(0, ExtendedUnormColor::new(PixelFormat::RGB10A82PXR10));
++        let a = compile_with(&bc, "fetch_blend", &no_null_loop, &xr_alpha)
++            .expect("compile fetch_blend xr_alpha");
++        link_and_validate(&a, &no_null_loop).expect("validate fetch_blend xr_alpha");
++        let (_, words) = link_standalone(&a, &no_null_loop).expect("link standalone xr_alpha");
++        assert!(
++            !entry_block_touches_image_descriptor(&words),
++            "pushed_alpha fetched in entry block without occupancy guard"
++        );
++        let end = crate::pipeline::link::IDENTITY_TEXTURES + crate::pipeline::PLANE_FETCHES;
++        assert!(
++            insts(&words).any(|(op, i)| op == CONSTANT && i.len() == 4 && i[3] == end),
++            "missing alpha fetch upper bound {end}"
++        );
++        assert!(
++            insts(&words).any(|(op, i)| op == CONSTANT
++                && i.len() == 4
++                && i[3] == crate::pipeline::OCCUPANCY_SECOND_PLANE_WORD_BASE),
++            "pushed_alpha on !nullDescriptor must check OCCUPANCY_SECOND_PLANE_WORD_BASE"
++        );
++    } else {
++        panic!("expected fragment_fetch fixture");
++    }
++}
+diff --git a/crates/metal2vulkan/src/tests/engine_ycbcr_planes.rs b/crates/metal2vulkan/src/tests/engine_ycbcr_planes.rs
+index 1288779b190efda8c0692c2011def5ac78c8015d..aa3164b83040d180c095c4c390b83b1497b68d79 100644
+--- a/crates/metal2vulkan/src/tests/engine_ycbcr_planes.rs
++++ b/crates/metal2vulkan/src/tests/engine_ycbcr_planes.rs
+@@ -207,3 +207,158 @@ fn an_access_without_implicit_derivatives_reads_the_second_plane_only_in_a_branc
+     }
+     assert!(ran > 0);
+ }
++
++/// An implicit-level fragment sample of a texture slot that may be held as two planes hoists its
++/// coordinate derivatives before branching so every load of set 2 stays inside a branch, and masks
++/// the slot's low resource-ID word by `IDENTITY_TEXTURES - 1` (`0xffff`) so shadow/feedback
++/// (`+65_536`) or in-place (`bit 31`) words never index out of bounds of set 2.
++#[test]
++fn implicit_level_fragment_sample_branches_before_second_plane_and_masks_slot_id() {
++    use std::collections::BTreeMap;
++    const DECORATE: u32 = 71;
++    const DESCRIPTOR_SET: u32 = 34;
++    const CONSTANT: u32 = 43;
++    const ACCESS_CHAIN: u32 = 65;
++    const IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
++    const BITWISE_AND: u32 = 199;
++
++    let Some(frag) = fixture("a2_fragment_bias_clamp") else {
++        return;
++    };
++    let mut at_slot = LowerInputs::new();
++    at_slot.two_plane_slots.insert(SlotRef {
++        stage: Stage::Fragment,
++        class: SlotClass::Texture,
++        index: 0,
++    });
++    let mut ran = 0;
++    for (stem, p) in committed_profiles().expect("profiles") {
++        if !p.second_planes() {
++            continue;
++        }
++        let what = format!("a2_fragment_bias_clamp on {stem}");
++        let Ok(a) = compile_with(&frag, "a2_fragment_bias_clamp", &p, &at_slot) else {
++            continue;
++        };
++        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
++        let (_, words) = link_standalone(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
++        let loads = second_plane_loads(&words);
++        assert!(!loads.is_empty(), "{what}: no load of a second plane");
++        assert!(
++            loads.iter().all(|&guarded| guarded),
++            "{what}: implicit-level fragment sample read set 2 outside a branch: {loads:?}"
++        );
++        // Verify every OpAccessChain directly into a set-2 variable uses a value masked by 0xffff.
++        let set2_vars: BTreeSet<u32> = insts(&words)
++            .filter(|(op, i)| *op == DECORATE && i.get(2..4) == Some(&[DESCRIPTOR_SET, 2][..]))
++            .map(|(_, i)| i[1])
++            .collect();
++        let consts: BTreeMap<u32, u32> = insts(&words)
++            .filter(|(op, i)| *op == CONSTANT && i.len() == 4)
++            .map(|(_, i)| (i[2], i[3]))
++            .collect();
++        let masked_ids: BTreeSet<u32> = insts(&words)
++            .filter(|(op, i)| {
++                *op == BITWISE_AND
++                    && i.len() >= 5
++                    && (consts.get(&i[3]) == Some(&0xffff) || consts.get(&i[4]) == Some(&0xffff))
++            })
++            .map(|(_, i)| i[2])
++            .collect();
++        let mut chains = 0;
++        for (op, i) in insts(&words) {
++            if (op == ACCESS_CHAIN || op == IN_BOUNDS_ACCESS_CHAIN)
++                && i.len() >= 5
++                && set2_vars.contains(&i[3])
++            {
++                assert!(
++                    masked_ids.contains(&i[4]),
++                    "{what}: set-2 access chain index {} is not masked by 0xffff",
++                    i[4]
++                );
++                chains += 1;
++            }
++        }
++        assert!(chains > 0, "{what}: expected set-2 access chain");
++        ran += 1;
++    }
++    assert!(ran > 0);
++}
++
++/// Combining `two_plane_slots` + `xr_srgb_slots` on a biased implicit-level fragment sample
++/// (including `BiasReach::Either` when bias may exceed `maxSamplerLodBias`) under `!nullDescriptor`
++/// validates at L3, keeps every set-2 load inside a branch, and masks every set-2 slot index.
++#[test]
++fn two_plane_and_xr_srgb_biased_fragment_sample_validates_without_null_descriptor() {
++    use std::collections::BTreeMap;
++    const DECORATE: u32 = 71;
++    const DESCRIPTOR_SET: u32 = 34;
++    const CONSTANT: u32 = 43;
++    const ACCESS_CHAIN: u32 = 65;
++    const IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
++    const BITWISE_AND: u32 = 199;
++
++    let Some(frag) = fixture("a2_fragment_bias_clamp") else {
++        return;
++    };
++    let slot = SlotRef {
++        stage: Stage::Fragment,
++        class: SlotClass::Texture,
++        index: 0,
++    };
++    let mut inputs = LowerInputs::new();
++    inputs.two_plane_slots.insert(slot);
++    inputs.xr_srgb_slots.insert(slot);
++
++    let mut ran = 0;
++    for (stem, p) in committed_profiles().expect("profiles") {
++        if !p.second_planes() || p.fields().descriptors.null_descriptor {
++            continue;
++        }
++        let what = format!("a2_fragment_bias_clamp (two_plane+xr_srgb) on {stem}");
++        let Ok(a) = compile_with(&frag, "a2_fragment_bias_clamp", &p, &inputs) else {
++            continue;
++        };
++        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
++        let (_, words) = link_standalone(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
++        let loads = second_plane_loads(&words);
++        assert!(!loads.is_empty(), "{what}: no load of a second plane");
++        assert!(
++            loads.iter().all(|&guarded| guarded),
++            "{what}: set-2 load outside a branch: {loads:?}"
++        );
++        let set2_vars: BTreeSet<u32> = insts(&words)
++            .filter(|(op, i)| *op == DECORATE && i.get(2..4) == Some(&[DESCRIPTOR_SET, 2][..]))
++            .map(|(_, i)| i[1])
++            .collect();
++        let consts: BTreeMap<u32, u32> = insts(&words)
++            .filter(|(op, i)| *op == CONSTANT && i.len() == 4)
++            .map(|(_, i)| (i[2], i[3]))
++            .collect();
++        let masked_ids: BTreeSet<u32> = insts(&words)
++            .filter(|(op, i)| {
++                *op == BITWISE_AND
++                    && i.len() >= 5
++                    && (consts.get(&i[3]) == Some(&0xffff) || consts.get(&i[4]) == Some(&0xffff))
++            })
++            .map(|(_, i)| i[2])
++            .collect();
++        for (op, i) in insts(&words) {
++            if (op == ACCESS_CHAIN || op == IN_BOUNDS_ACCESS_CHAIN)
++                && i.len() >= 5
++                && set2_vars.contains(&i[3])
++            {
++                assert!(
++                    masked_ids.contains(&i[4]),
++                    "{what}: set-2 access chain index {} is not masked by 0xffff",
++                    i[4]
++                );
++            }
++        }
++        ran += 1;
++    }
++    assert!(
++        ran > 0,
++        "expected at least one !nullDescriptor profile supporting second_planes()"
++    );
++}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 7b753c25e28d04b912c2ae04bd510480eb436e0a..6cefe7e3a67ef810bce5b4a8fe5b6941c4034024 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -443,6 +443,7 @@ const	metal2vulkan::metal::sampler::NOT_MIPMAPPED_MAX_LOD	pub const NOT_MIPMAPPE
+ const	metal2vulkan::metal::vertex::MAX_VERTEX_ALIGNMENT	pub const MAX_VERTEX_ALIGNMENT: u32
+ const	metal2vulkan::pipeline::COMPILED_STAGE_WEIGHT	pub const COMPILED_STAGE_WEIGHT: u64
+ const	metal2vulkan::pipeline::DEEP_THREADGROUP	pub const DEEP_THREADGROUP: u32
++const	metal2vulkan::pipeline::FETCH_ELEMENTS	pub const FETCH_ELEMENTS: u32
+ const	metal2vulkan::pipeline::GRID_TILE_THREADS	pub const GRID_TILE_THREADS: u32
+ const	metal2vulkan::pipeline::INPUT_ATTACHMENT_SET	pub const INPUT_ATTACHMENT_SET: u32
+ const	metal2vulkan::pipeline::IN_PLACE	pub const IN_PLACE: u32
+@@ -450,12 +451,14 @@ const	metal2vulkan::pipeline::IN_PLACE_COLORS	pub const IN_PLACE_COLORS: u32
+ const	metal2vulkan::pipeline::IN_PLACE_COLOR_SHIFT	pub const IN_PLACE_COLOR_SHIFT: u32
+ const	metal2vulkan::pipeline::NONUNIFORM	pub const NONUNIFORM: u32
+ const	metal2vulkan::pipeline::OCCUPANCY_BINDING	pub const OCCUPANCY_BINDING: u32
++const	metal2vulkan::pipeline::OCCUPANCY_FETCH_WORD_BASE	pub const OCCUPANCY_FETCH_WORD_BASE: u32
+ const	metal2vulkan::pipeline::OCCUPANCY_SAMPLED_WORD_BASE	pub const OCCUPANCY_SAMPLED_WORD_BASE: u32
+ const	metal2vulkan::pipeline::OCCUPANCY_SECOND_PLANE_WORD_BASE	pub const OCCUPANCY_SECOND_PLANE_WORD_BASE: u32
+ const	metal2vulkan::pipeline::OCCUPANCY_STORAGE_TEXEL_WORD_BASE	pub const OCCUPANCY_STORAGE_TEXEL_WORD_BASE: u32
+ const	metal2vulkan::pipeline::OCCUPANCY_STORAGE_WORD_BASE	pub const OCCUPANCY_STORAGE_WORD_BASE: u32
+ const	metal2vulkan::pipeline::OCCUPANCY_UNIFORM_TEXEL_WORD_BASE	pub const OCCUPANCY_UNIFORM_TEXEL_WORD_BASE: u32
+ const	metal2vulkan::pipeline::OCCUPANCY_WORDS	pub const OCCUPANCY_WORDS: u32
++const	metal2vulkan::pipeline::PLANE_FETCHES	pub const PLANE_FETCHES: u32
+ const	metal2vulkan::pipeline::SECOND_PLANE_SET	pub const SECOND_PLANE_SET: u32
+ const	metal2vulkan::pipeline::SEQ_CST_FENCE_WORD	pub const SEQ_CST_FENCE_WORD: u64
+ const-value	metal2vulkan-air::bitstream::BLOCKINFO_BLOCK_ID	0
+@@ -521,6 +524,7 @@ const-value	metal2vulkan::metal::sampler::NOT_MIPMAPPED_MAX_LOD	0.25
+ const-value	metal2vulkan::metal::vertex::MAX_VERTEX_ALIGNMENT	4
+ const-value	metal2vulkan::pipeline::COMPILED_STAGE_WEIGHT	39_014
+ const-value	metal2vulkan::pipeline::DEEP_THREADGROUP	64
++const-value	metal2vulkan::pipeline::FETCH_ELEMENTS	4096
+ const-value	metal2vulkan::pipeline::GRID_TILE_THREADS	256
+ const-value	metal2vulkan::pipeline::INPUT_ATTACHMENT_SET	3
+ const-value	metal2vulkan::pipeline::IN_PLACE	1 <<31
+@@ -528,12 +532,14 @@ const-value	metal2vulkan::pipeline::IN_PLACE_COLORS	4
+ const-value	metal2vulkan::pipeline::IN_PLACE_COLOR_SHIFT	24
+ const-value	metal2vulkan::pipeline::NONUNIFORM	1
+ const-value	metal2vulkan::pipeline::OCCUPANCY_BINDING	7
++const-value	metal2vulkan::pipeline::OCCUPANCY_FETCH_WORD_BASE	OCCUPANCY_SECOND_PLANE_WORD_BASE + (IDENTITY_TEXTURES + PLANE_FETCHES) / 32
+ const-value	metal2vulkan::pipeline::OCCUPANCY_SAMPLED_WORD_BASE	0
+ const-value	metal2vulkan::pipeline::OCCUPANCY_SECOND_PLANE_WORD_BASE	12288
+ const-value	metal2vulkan::pipeline::OCCUPANCY_STORAGE_TEXEL_WORD_BASE	10240
+ const-value	metal2vulkan::pipeline::OCCUPANCY_STORAGE_WORD_BASE	4096
+ const-value	metal2vulkan::pipeline::OCCUPANCY_UNIFORM_TEXEL_WORD_BASE	8192
+ const-value	metal2vulkan::pipeline::OCCUPANCY_WORDS	16384
++const-value	metal2vulkan::pipeline::PLANE_FETCHES	256
+ const-value	metal2vulkan::pipeline::SECOND_PLANE_SET	2
+ const-value	metal2vulkan::pipeline::SEQ_CST_FENCE_WORD	256
+ enum	metal2vulkan-air::abi::AbiHandle	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum AbiHandle
+diff --git a/crates/metal2vulkan/tests/api_surface.rs b/crates/metal2vulkan/tests/api_surface.rs
+index edf766f38e8f146a4143c0d6b3ed88e77859cf67..876c241c334bc379eb1bdffbd9f1638e346c7459 100644
+--- a/crates/metal2vulkan/tests/api_surface.rs
++++ b/crates/metal2vulkan/tests/api_surface.rs
+@@ -310,6 +310,9 @@ surface! {
+     "pipeline" => metal2vulkan::pipeline {
+         fn heap_unused_while_pending;
+         const SECOND_PLANE_SET;
++        const FETCH_ELEMENTS;
++        const PLANE_FETCHES;
++        const OCCUPANCY_FETCH_WORD_BASE;
+         const OCCUPANCY_BINDING;
+         const OCCUPANCY_SAMPLED_WORD_BASE;
+         const OCCUPANCY_STORAGE_WORD_BASE;

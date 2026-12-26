@@ -82,3 +82,6 @@ Refresh-shader-API-and-runtime-records-for-the-rebas.patch
 Count-an-asynchronous-copy-s-loops-in-32-bits.patch
 Runtime-record-deferred-store-render-passes-inline-o.patch
 Runtime-trace-final-Vulkan-render-areas-on-request.patch
+Runtime-attribute-Shared-coherence-bytes-by-block-so.patch
+Runtime-preserve-set-2-across-set-0-1-binds-lock-wri.patch
+Compiler-guard-set-2-and-nullDescriptor-image-access.patch

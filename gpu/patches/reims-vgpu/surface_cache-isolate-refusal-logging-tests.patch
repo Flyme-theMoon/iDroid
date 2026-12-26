@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:47:49 +0800
+Subject: [PATCH] surface_cache: isolate refusal logging tests
+
+Keep separate test histories and serialize the process-wide log hook.
+
+Upstream-Status: Pending
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ .../src/graphics/decode/surface_cache.rs      | 44 ++++++++++++-------
+ 1 file changed, 28 insertions(+), 16 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index c152ac18d92c8245bef3fe39b335bbdde9266dfc..69187a1b603b9e87331e9075ef1ef89cf4574b57 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -6937,7 +6937,7 @@ impl<P: Platform> SurfaceCaches<P> {
+         let code = in_place_refused_code(why);
+         reims_vgpu_vulkan::answer::count_kind(code);
+         let kind = (desc.pixel_format, desc.width, desc.height, desc.usage);
+-        note_refused_in_place(block, code, why, kind);
++        note_refused_in_place(&REFUSED_IN_PLACE_KINDS, block, code, why, kind);
+     }
+ 
+     /// The why the platform refused an image of `desc` in place, its rows `bytes_per_row` apart,
+@@ -7307,7 +7307,7 @@ impl<P: Platform> SurfaceCaches<P> {
+         let (code, _) = why_code(shapes::MOVED_IN_PLACE_REFUSED, why);
+         reims_vgpu_vulkan::answer::count_kind(code);
+         let kind = (desc.pixel_format, desc.width, desc.height, desc.usage);
+-        note_refused_move(block, code, why, kind);
++        note_refused_move(&REFUSED_MOVE_KINDS, block, code, why, kind);
+     }
+ 
+     /// Moves the in-place shape `id` of the block at `block`'s cache to `image`, of its kind's
+@@ -10158,13 +10158,13 @@ fn why_code(prefix: &'static str, why: &str) -> (&'static str, bool) {
+ /// would write the first kind of each why and drop the others at debug, each still spending one
+ /// of the kinds [`first_refused_kind`] keeps.
+ fn note_refused_move(
++    kinds: &Mutex<Vec<RefusedKind>>,
+     block: u64,
+     code: &'static str,
+     why: &'static str,
+     kind: (u64, u64, u64, u64),
+ ) {
+-    static KINDS: Mutex<Vec<RefusedKind>> = Mutex::new(Vec::new());
+-    if !first_refused_kind(&KINDS, why, kind) {
++    if !first_refused_kind(kinds, why, kind) {
+         return;
+     }
+     let (format, width, height, usage) = kind;
+@@ -10183,13 +10183,13 @@ fn note_refused_move(
+ /// line a kind, of the first [`REFUSED_KINDS_LOGGED`] kinds, the kinds apart from the refused
+ /// moves'. The line names no `kind` for the library's logger, as [`note_refused_move`]'s does not.
+ fn note_refused_in_place(
++    kinds: &Mutex<Vec<RefusedKind>>,
+     block: u64,
+     code: &'static str,
+     why: &'static str,
+     kind: (u64, u64, u64, u64),
+ ) {
+-    static KINDS: Mutex<Vec<RefusedKind>> = Mutex::new(Vec::new());
+-    if !first_refused_kind(&KINDS, why, kind) {
++    if !first_refused_kind(kinds, why, kind) {
+         return;
+     }
+     let (format, width, height, usage) = kind;
+@@ -10205,6 +10205,9 @@ fn note_refused_in_place(
+ /// A refusal's why, and its image's pixel format, width, height and usage.
+ type RefusedKind = (&'static str, (u64, u64, u64, u64));
+ 
++static REFUSED_MOVE_KINDS: Mutex<Vec<RefusedKind>> = Mutex::new(Vec::new());
++static REFUSED_IN_PLACE_KINDS: Mutex<Vec<RefusedKind>> = Mutex::new(Vec::new());
++
+ /// Whether a refusal for `why`, of an image of `kind` (its pixel format, width, height and
+ /// usage), is the first of its kind in `kinds` for the process: each kind is logged once, of the
+ /// first [`REFUSED_KINDS_LOGGED`] kinds (docs/conventions.md, [`note_refused_move`],
+@@ -16573,6 +16576,9 @@ pub(super) mod tests {
+     use super::super::{DecodeError, no_raise};
+     use super::*;
+ 
++    // These tests install a process-wide log hook.
++    static REFUSAL_LOG: Mutex<()> = Mutex::new(());
++
+     /// Each copy of the host's own the platform refuses is counted ([`COPY_REFUSED`]), and the
+     /// first of each kind of copy is logged at WARN, whatever block it is of, the rest at debug
+     /// (the module doc, "Refused copies"; docs/conventions.md): two kinds of copy of two blocks
+@@ -16583,6 +16589,7 @@ pub(super) mod tests {
+ 
+         let lines = Arc::new(Mutex::new(Vec::new()));
+         let seen = Arc::clone(&lines);
++        let _log = REFUSAL_LOG.lock();
+         assert!(logging::set_hook(
+             log::LevelFilter::Warn,
+             Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+@@ -27720,21 +27727,23 @@ pub(super) mod tests {
+     #[test]
+     fn a_refused_move_in_place_logs_each_kind_of_its_why_once() {
+         use reims_vgpu_vulkan::core::logging;
++        let moves_seen = Mutex::new(Vec::new());
+ 
+         let lines = Arc::new(Mutex::new(Vec::new()));
+         let seen = Arc::clone(&lines);
++        let _log = REFUSAL_LOG.lock();
+         assert!(logging::set_hook(
+             log::LevelFilter::Info,
+             Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+         ));
+         let code = "rt-shape-moved-in-place-refused-dma-buf";
+-        note_refused_move(0x1000, code, "dma-buf", (115, 48, 48, 0x5));
+-        note_refused_move(0x1000, code, "dma-buf", (115, 35, 35, 0x5));
+-        note_refused_move(0x2000, code, "dma-buf", (115, 48, 48, 0x5));
++        note_refused_move(&moves_seen, 0x1000, code, "dma-buf", (115, 48, 48, 0x5));
++        note_refused_move(&moves_seen, 0x1000, code, "dma-buf", (115, 35, 35, 0x5));
++        note_refused_move(&moves_seen, 0x2000, code, "dma-buf", (115, 48, 48, 0x5));
+         let retarget = "rt-shape-moved-in-place-refused-retarget";
+-        note_refused_move(0x3000, retarget, "retarget", (53, 512, 512, 0x3));
++        note_refused_move(&moves_seen, 0x3000, retarget, "retarget", (53, 512, 512, 0x3));
+         for n in 0..REFUSED_KINDS_LOGGED as u64 {
+-            note_refused_move(0x4000, code, "dma-buf", (80, 64 + n, 8, 0x1));
++            note_refused_move(&moves_seen, 0x4000, code, "dma-buf", (80, 64 + n, 8, 0x1));
+         }
+         logging::clear_hook();
+         let refused: Vec<String> = (lines.lock().iter())
+@@ -27769,21 +27778,24 @@ pub(super) mod tests {
+     #[test]
+     fn a_shape_not_made_in_place_logs_each_kind_of_its_why_once() {
+         use reims_vgpu_vulkan::core::logging;
++        let moves_seen = Mutex::new(Vec::new());
+ 
+         let lines = Arc::new(Mutex::new(Vec::new()));
+         let seen = Arc::clone(&lines);
++        let _log = REFUSAL_LOG.lock();
+         assert!(logging::set_hook(
+             log::LevelFilter::Info,
+             Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+         ));
++        let makes_seen = Mutex::new(Vec::new());
+         let code = in_place_refused_code("host-memory");
+-        note_refused_in_place(0x1000, code, "host-memory", (70, 18, 18, 0x7));
+-        note_refused_in_place(0x1000, code, "host-memory", (70, 36, 18, 0x7));
+-        note_refused_in_place(0x2000, code, "host-memory", (70, 18, 18, 0x7));
++        note_refused_in_place(&makes_seen, 0x1000, code, "host-memory", (70, 18, 18, 0x7));
++        note_refused_in_place(&makes_seen, 0x1000, code, "host-memory", (70, 36, 18, 0x7));
++        note_refused_in_place(&makes_seen, 0x2000, code, "host-memory", (70, 18, 18, 0x7));
+         let dma_buf = in_place_refused_code("dma-buf");
+-        note_refused_in_place(0x3000, dma_buf, "dma-buf", (115, 48, 48, 0x5));
++        note_refused_in_place(&makes_seen, 0x3000, dma_buf, "dma-buf", (115, 48, 48, 0x5));
+         let moved = "rt-shape-moved-in-place-refused-host-memory";
+-        note_refused_move(0x1000, moved, "host-memory", (70, 18, 18, 0x7));
++        note_refused_move(&moves_seen, 0x1000, moved, "host-memory", (70, 18, 18, 0x7));
+         logging::clear_hook();
+         let lines = lines.lock();
+         let refused: Vec<&String> = (lines.iter())

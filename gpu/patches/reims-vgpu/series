@@ -53,3 +53,7 @@ guest-support-opaque-pointees-and-note-argument-bind.patch
 gpu-resolve-real-host-VkDeviceAddress-for-unpinned-b.patch
 graphics-list-Copied-host-memory-and-pool-heaps-on-c.patch
 graphics-allow-disabling-the-render-area-hint-for-co.patch
+rt_platform-export-Shared-coherence-stage-splits-sou.patch
+rt_platform-attribute-Copied-scans-by-cause.patch
+rt_platform-retain-pipeline-function-names-for-devic.patch
+surface_cache-isolate-refusal-logging-tests.patch
