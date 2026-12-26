@@ -57,3 +57,4 @@ rt_platform-export-Shared-coherence-stage-splits-sou.patch
 rt_platform-attribute-Copied-scans-by-cause.patch
 rt_platform-retain-pipeline-function-names-for-devic.patch
 surface_cache-isolate-refusal-logging-tests.patch
+graphics-bind-short-views-for-staged-surface-tails-o.patch

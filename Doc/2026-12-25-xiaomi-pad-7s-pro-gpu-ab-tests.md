@@ -268,3 +268,23 @@ M2V_TRACE_RENDER_AREA=1
 ### 取舍与回退
 
 三轮的整段扫描原因计数均未见增长。07A 缩窄逻辑没有单独实测，分派次数也不足以推导节省的字节数。保留扫描归因，暂缓 07A 缩窄和 07B 复用。实验结束后已移除测试参数，恢复 R1。当前代码默认关闭 06 来源拆解，已移除 07A、07B 的实验开关。历史日志仍可用 [summary.py](b-check/summary.py) 分析。
+
+## 07C · 缩小 Surface 暂存缓冲的缓存维护范围（待实机对照）
+
+R2 的来源拆解把大部分 Flush 和 Invalidate 指向 `surface_staging`。R3 的 9,502 次填充共 11.45 GiB，平均约 1.23 MiB，未命中内容复用。两轮负载不同，不能用这个均值推算 R2 的节省量。
+
+`surface_cache.rs` 中的 `Spares` 保留整块 16 MiB 缓冲。即使 `pack` 只需要一小段，原来 GPU 仍绑定整块。metal2vulkan 的 `Ranges::of` 按绑定的 Shared Buffer 范围计算提交前的 Flush，写入时 `wrote_buffer` 也按该范围登记。对于只用 1 MiB 的空闲整块，实验路径绑定同一地址的 1 MiB 视图。底层分配仍为 16 MiB，复制内容、同步时机和缓存池容量不变。
+
+- 只缩小 Copied Surface 上传和下载的末块，使用原有的 64 KiB 向上取整长度。完整块、多轮循环下载、调用录制和创建视图失败时沿用原缓冲。普通客体 Buffer 和 Heap 不参与。
+- 同一测试包先按 R1 的设置跑基线，系统 Vulkan、3200 × 2136、60 Hz。实验组仅向 PadLab 的 `files/mac/gpu-host.args` 追加下面两行，保留其他参数，重启 GPU Host。删除这两行并重启即可回退。默认关闭，旧版 1697 未包含此补丁。
+
+```text
+--env
+REIMS_VGPU_STAGING_TAIL=1
+```
+
+1. 两组交替重复相同次数的窗口拖动、缩放、菜单展开和滚动。先检查 `gpu-host.log` 的 `degradation counts`。实验组的 `rt-staging-tail-views` 表示创建成功的短视图次数，`rt-staging-tail-trimmed-bytes` 表示这些视图排除的尾部容量。两项均为累计量，不能当作 Vulkan 实际减少的字节数。
+2. 用 `python3 Doc/b-check/summary.py gpu-host.log --json` 对比相近负载下的 `per_frame.flush_mib`、`per_frame.invalidate_mib` 和提交等待。检查实际填充与下载量是否相近。首轮保持 06 来源拆解关闭。若需要按来源核对，在两组同时开启拆解后另测。
+3. 单列黑块、陈旧画面、超时、复制拒绝及设备丢失。设备丢失时只比较故障前快照。如果画面或稳定性回退，恢复基线。短视图需要额外创建 Buffer 对象，维护范围缩小能否改善帧时间仍需实测。
+
+**宿主机核对。** [reims-vgpu 补丁](../gpu/patches/reims-vgpu/graphics-bind-short-views-for-staged-surface-tails-o.patch) 在 Linux x86_64、Mesa Lavapipe 25.0.7 上测试。用 `cargo test -p reims-vgpu-vulkan --lib staging_tail_on_vulkan` 分别检查默认、显式关闭、开启、开启并录制调用四种配置。开启时 16 MiB 暂存块的 64 KiB 视图与原块共用 CPU 和 GPU 地址，双向复制正确，紧邻范围外的字节保持原值，原块仍可用于下一次更大的绑定。另有 8 个 Blit 和 2 个来源及时间统计用例通过。开启实验开关后，无窗口测试构建的 191 个 `surface_cache::tests` 用例全部通过，覆盖末块取整、跨块、稀疏范围和多轮循环下载。Lavapipe 使用一致性内存，这些结果没有测量 Mali 的缓存维护耗时。
