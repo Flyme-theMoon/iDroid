@@ -85,3 +85,4 @@ Runtime-trace-final-Vulkan-render-areas-on-request.patch
 Runtime-attribute-Shared-coherence-bytes-by-block-so.patch
 Runtime-preserve-set-2-across-set-0-1-binds-lock-wri.patch
 Compiler-guard-set-2-and-nullDescriptor-image-access.patch
+Runtime-test-barriers-after-plain-writes-on-ordered-.patch
