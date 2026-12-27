@@ -1,6 +1,6 @@
 # PadLab · macOS 实验开关
 
-在 PadLab 选中 macOS，打开 **Settings → Display and graphics → Experimental features**。也可以在设置里搜索“实验性功能”。本栏目用英文，选择项右边的 ⓘ 可以查看测试目的和风险。
+在 PadLab 选中 macOS，打开 **Settings → Display and graphics → Experimental features**。也可以在设置里搜索“实验性功能”。本栏保留英文选项名，说明和提示使用简体中文。点击选择项右边的 ⓘ 即可查看测试目的和风险。
 
 **修改后正常重启 macOS 即可生效**，无需重启平板。建议固定驱动、分辨率和刷新率，一轮只改一项。不要在启动期间切换。
 

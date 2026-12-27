@@ -2,36 +2,36 @@
 <resources>
     <bool name="mac_experiments_available">true</bool>
     <string name="mac_experiments">Experimental features</string>
-    <string name="mac_exp_intro">Restart macOS to apply changes. Test one option at a time with the same windows and resolution.</string>
+    <string name="mac_exp_intro">修改后请重启 macOS。每轮只改一项，保持窗口和分辨率不变，方便比较效果。</string>
     <string name="mac_exp_manual">Use saved GPU arguments</string>
-    <string name="mac_exp_manual_detail">Use gpu-host.args for GPU tests. Turn this off to use the switches here. Your file stays intact.</string>
+    <string name="mac_exp_manual_detail">开启时使用 gpu-host.args 中的参数。关闭此项后可使用下方的 GPU 开关，原文件会保留。</string>
     <string name="mac_exp_barriers">Window edge synchronization</string>
-    <string name="mac_exp_barriers_detail">02b-03 · Check for fewer black edges when switching windows. Extra waits on the system Mali driver may reduce FPS.</string>
+    <string name="mac_exp_barriers_detail">02b-03 · 反复切换窗口，观察边缘黑块是否减少。使用系统 Mali 驱动时，额外的同步等待可能降低帧率。</string>
     <string name="mac_exp_area">Full render area</string>
-    <string name="mac_exp_area_detail">02b-02 · Test whether black strips persist when the GPU uses the full render area. Individual draws still use their own bounds.</string>
+    <string name="mac_exp_area_detail">02b-02 · 让 GPU 使用完整渲染区域，观察窗口边缘是否仍有黑条。每次绘制仍按原范围裁剪。</string>
     <string name="mac_exp_surfaces">WindowServer display surfaces</string>
-    <string name="mac_exp_surfaces_help">05A · Drag the same window for 20 seconds in each mode and compare FPS. Linear pages may avoid an extra full-screen clear. Compressed requests the opposite setting. Original restores the preference from before this test on the next macOS boot. Restore it before changing builds.</string>
+    <string name="mac_exp_surfaces_help">05A · 每种模式下拖动同一个窗口 20 秒，比较帧率。Linear 使用线性显示页，可能省去一次全屏清空。Compressed 请求使用压缩显示页。换版本前，请选回 Original setting 并重启一次 macOS，恢复测试前的设置。</string>
     <string-array name="mac_exp_surfaces_options">
-        <item>Original setting</item>
-        <item>Linear · test smoother window dragging</item>
-        <item>Compressed · compare frame rates</item>
+        <item>Original setting · 恢复测试前的设置</item>
+        <item>Linear · 测试拖动窗口是否更流畅</item>
+        <item>Compressed · 请求压缩显示页，对比帧率</item>
     </string-array>
     <string name="mac_exp_tail">Smaller transfer ranges</string>
-    <string name="mac_exp_tail_detail">07C · Limit cache work on short GPU transfers. Check for smoother scrolling and watch for stale images.</string>
+    <string name="mac_exp_tail_detail">07C · 小量传输时缩小 GPU 缓存更新范围。滚动页面，观察是否更流畅、是否有旧画面残留。</string>
     <string name="mac_exp_profile">GPU stability profile</string>
-    <string name="mac_exp_profile_help">01 / 02 · Compare memory synchronization and command recording. Switch between D and C to test copied memory, or D and B to test recording. A and B may cause freezes on Mali. Save your work first. Automatic keeps the driver defaults.</string>
+    <string name="mac_exp_profile_help">01 / 02 · 对比 D 和 C，检查内存同步方式对稳定性的影响。对比 D 和 B，检查命令录制方式的影响。A 和 B 在 Mali 上可能导致系统卡死，请先保存工作。Automatic 沿用驱动默认设置。</string>
     <string-array name="mac_exp_profiles">
-        <item>Automatic · driver defaults</item>
-        <item>A · Legacy sync, secondary recording</item>
-        <item>B · Copied heap sync, secondary recording</item>
-        <item>C · Legacy sync, inline recording</item>
-        <item>D · Copied heap sync, inline recording</item>
+        <item>Automatic · 沿用驱动默认设置</item>
+        <item>A · 旧同步方式，次级命令缓冲区</item>
+        <item>B · 复制堆同步，次级命令缓冲区</item>
+        <item>C · 旧同步方式，内联录制</item>
+        <item>D · 复制堆同步，内联录制</item>
     </string-array>
     <string name="mac_exp_coherence">GPU memory counters</string>
-    <string name="mac_exp_coherence_detail">06 · Log which buffers need cache updates. Use this to compare transfer ranges.</string>
+    <string name="mac_exp_coherence_detail">06 · 记录各类缓冲区的缓存更新量，方便对比开启和关闭 07C 后的差异。</string>
     <string name="mac_exp_trace">Detailed rendering log</string>
-    <string name="mac_exp_trace_detail">02b · Record draws, frames and render areas to investigate black blocks. Logs grow quickly. Turn off for FPS tests.</string>
+    <string name="mac_exp_trace_detail">02b · 记录绘制命令、帧时间和渲染区域，用于排查黑块。日志增长很快，测帧率时请关闭。</string>
     <string name="mac_exp_reset">Reset experiments</string>
-    <string name="mac_exp_reset_detail">Restore the original settings on the next macOS boot.</string>
-    <string name="mac_exp_reset_message">Clear all experiment choices? Saved GPU arguments will be used again if present. Restart macOS to restore the previous WindowServer setting.</string>
+    <string name="mac_exp_reset_detail">清除本栏的实验选项，重启 macOS 后生效。</string>
+    <string name="mac_exp_reset_message">要重置所有实验选项吗？如果保留了 gpu-host.args，下次启动将重新使用其中的参数。请重启 macOS，恢复测试前的 WindowServer 设置。</string>
 </resources>
