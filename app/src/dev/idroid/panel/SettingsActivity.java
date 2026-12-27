@@ -1174,7 +1174,7 @@ public final class SettingsActivity extends Activity {
                 indexExperiment(R.string.mac_exp_coherence, "06 coherence counters 缓存");
                 indexExperiment(R.string.mac_exp_trace, "02b trace frames logs 日志");
             }
-            indexExperiment(R.string.mac_exp_reset, "reset experiments 恢复默认");
+            indexExperiment(R.string.mac_exp_reset, "reset experiments r1 baseline 恢复默认 恢复基线 重置");
         }
 
         // CONTROLS
@@ -1784,8 +1784,14 @@ public final class SettingsActivity extends Activity {
                         .setMessage(R.string.mac_exp_reset_message)
                         .setNegativeButton(android.R.string.cancel, null)
                         .setPositiveButton(R.string.mac_exp_reset, (d, which) -> {
-                            prefs.edit().clear().apply();
+                            // Clearing alone would reactivate a saved gpu-host.args file.
+                            prefs.edit().clear()
+                                    .putString(MacExperiments.PROFILE, "D")
+                                    .putBoolean(MacExperiments.MANUAL, false)
+                                    .apply();
                             render();
+                            android.widget.Toast.makeText(this, R.string.mac_exp_reset_done,
+                                    android.widget.Toast.LENGTH_LONG).show();
                         }).show());
     }
 

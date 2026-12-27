@@ -31,7 +31,8 @@
     <string name="mac_exp_coherence_detail">06 · 记录各类缓冲区的缓存更新量，方便对比开启和关闭 07C 后的差异。</string>
     <string name="mac_exp_trace">Detailed rendering log</string>
     <string name="mac_exp_trace_detail">02b · 记录绘制命令、帧时间和渲染区域，用于排查黑块。日志增长很快，测帧率时请关闭。</string>
-    <string name="mac_exp_reset">Reset experiments</string>
-    <string name="mac_exp_reset_detail">清除本栏的实验选项，重启 macOS 后生效。</string>
-    <string name="mac_exp_reset_message">要重置所有实验选项吗？如果保留了 gpu-host.args，下次启动将重新使用其中的参数。请重启 macOS，恢复测试前的 WindowServer 设置。</string>
+    <string name="mac_exp_reset">Reset to R1</string>
+    <string name="mac_exp_reset_detail">恢复 R1 基线（D 组 + 03 保护），关闭五个实验开关。</string>
+    <string name="mac_exp_reset_message">恢复 R1 实验配置吗？将选中 D 组，保留 03 保护，关闭五个实验开关，并将 WindowServer 设为 Original setting。旧参数文件会保留，但不再加载。驱动、分辨率和刷新率不变。重启 macOS 后生效。</string>
+    <string name="mac_exp_reset_done">已保存 R1 基线配置，请重启 macOS 使其生效。</string>
 </resources>

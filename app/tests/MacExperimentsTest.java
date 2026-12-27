@@ -60,5 +60,14 @@ public final class MacExperimentsTest {
                 "--env", "M2V_DUMP_SPIRV=1", "--env", "REIMS_VGPU_LOG=warn,reims_vgpu::graphics=info");
         prefs.put(MacExperiments.TRACE, false);
         expect(prefs);
+
+        // R1 must ignore the old file and request D even on a different driver.
+        prefs.clear();
+        prefs.put(MacExperiments.PROFILE, "D");
+        prefs.put(MacExperiments.MANUAL, false);
+        check(MacExperiments.surfaces(prefs).equals("original"));
+        check(!MacExperiments.manual(prefs, true));
+        check(MacExperiments.hostFlags(prefs, custom).equals(Arrays.asList(
+                "--env", "REIMS_VGPU_COPIED_HEAP_ESCAPES=1", "--env", "M2V_SECONDARY_RENDER_PASS=0")));
     }
 }
