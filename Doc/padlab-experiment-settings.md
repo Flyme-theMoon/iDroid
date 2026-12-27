@@ -1,0 +1,33 @@
+# PadLab · macOS 实验开关
+
+在 PadLab 选中 macOS，打开 **Settings → Display and graphics → Experimental features**。也可以在设置里搜索“实验性功能”。本栏目用英文，选择项右边的 ⓘ 可以查看测试目的和风险。
+
+**修改后正常重启 macOS 即可生效**，无需重启平板。建议固定驱动、分辨率和刷新率，一轮只改一项。不要在启动期间切换。
+
+如果有旧的 `files/mac/gpu-host.args`，初始状态会显示 **Use saved GPU arguments**。关闭它即可展开界面里的 GPU 选项，原文件不会被改写。重新打开后，GPU 参数完全由原文件控制。WindowServer 的设置独立生效。
+
+| 控件 | 对照方法 |
+| --- | --- |
+| Window edge synchronization | 02b-03。系统 Mali 驱动下切换 Edge、系统设置和弹窗，比较黑边次数和残留时间。额外等待可能降低帧率。 |
+| Full render area | 02b-02。单独打开后比较黑带，仍保留每次绘制的裁剪范围。 |
+| WindowServer display surfaces | 05A。先以 Original setting 连续拖窗，再改为 Linear 重启后重复，使用相同大小的窗口和路径。Compressed 用于显式请求压缩，实际存储格式仍由底层决定。 |
+| Smaller transfer ranges | 07C。对比连续滚动是否流畅，检查旧画面和闪烁。 |
+| GPU stability profile | [01 / 02 四组配置](2026-12-25-xiaomi-pad-7s-pro-gpu-ab-tests.md#四组配置)。Automatic 沿用驱动默认值。D 与 C 对比内存同步，D 与 B 对比命令录制。A、B 可能触发冻结，先保存工作。 |
+| GPU memory counters | 06。按内存来源统计缓存维护量。建议单独测试，记录每帧字节数。 |
+| Detailed rendering log | 02b。排查时短时开启，复现后导出日志。高频记录会影响性能，测帧率时关闭。 |
+
+**Reset experiments** 只清空本栏选项。旧参数文件如存在会重新生效。重启一次 macOS 后，WindowServer 会恢复实验前的偏好，包括此前未设置的情况。之前已用 05A 独立分支写入的值会被视为本次的原值。先恢复并完成一次启动，再换回不带这些控件的旧包。
+
+## 构建与检查
+
+沿用已配置的 PadLab 构建环境和本地验证过的基准 APK。首次安装这一分支需要重新打包，之后在同一包内切换即可。
+
+```sh
+scripts/gpu-sources.sh reims-vgpu metal2vulkan
+scripts/build-gpu.sh lib host
+python3 scripts/build-padlab.py --gpu-host build/gpu/host
+```
+
+打包脚本检查 GPU 库中的实验参数，并在匹配时编译 Android fwprep 处理可回退的 05A 设置。仅复用原包、GPU 库缺少实验参数时，PadLab 会隐藏该栏。不要用只含界面的包测试。
+
+03 保护沿用平板分支原行为，未新增独立开关，也未重新引入已经撤回的 R3 填充复用实验。原有分辨率、刷新率和性能浮窗仍在同一设置页。

@@ -1161,6 +1161,22 @@ public final class SettingsActivity extends Activity {
                     R.drawable.ic_ui_home_display, indigo);
         }
 
+        if (Gpu.experimentsAvailable(this, current)) {
+            indexExperiment(R.string.mac_experiments, "padlab gpu experimental features 实验性功能 黑块 帧率");
+            indexExperiment(R.string.mac_exp_surfaces, "05a fps linear compressed window drag 拖窗 帧率");
+            boolean file = hasMacArguments();
+            if (file) indexExperiment(R.string.mac_exp_manual, "gpu-host.args 参数");
+            if (!MacExperiments.manual(Gpu.experiments(this).getAll(), file)) {
+                indexExperiment(R.string.mac_exp_barriers, "02b-03 black blocks mali 黑块 黑边");
+                indexExperiment(R.string.mac_exp_area, "02b-02 scissor black strips 黑条");
+                indexExperiment(R.string.mac_exp_tail, "07c staging cache scroll 缓存");
+                indexExperiment(R.string.mac_exp_profile, "01 02 copied heap secondary inline 崩溃");
+                indexExperiment(R.string.mac_exp_coherence, "06 coherence counters 缓存");
+                indexExperiment(R.string.mac_exp_trace, "02b trace frames logs 日志");
+            }
+            indexExperiment(R.string.mac_exp_reset, "reset experiments 恢复默认");
+        }
+
         // CONTROLS
         if (available(Page.CONTROLS)) {
             if (phone) {
@@ -1726,6 +1742,68 @@ public final class SettingsActivity extends Activity {
                         R.string.settings_turnip_help, v -> chooseTurnipMode(mode));
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
+        if (Gpu.experimentsAvailable(this, Device.current(this))) macExperiments();
+    }
+
+    private void indexExperiment(int title, String keywords) {
+        indexSetting(title, keywords, Page.DISPLAY, R.drawable.ic_ui_home_display, ui.textSecondary);
+    }
+
+    private boolean hasMacArguments() {
+        return !Gpu.hostFlags(Device.MAC.home(this)).isEmpty();
+    }
+
+    private void macExperiments() {
+        android.content.SharedPreferences prefs = Gpu.experiments(this);
+        LinearLayout g = group(getString(R.string.mac_experiments));
+        ui.footer(g, getText(R.string.mac_exp_intro));
+        boolean file = hasMacArguments();
+        boolean manual = MacExperiments.manual(prefs.getAll(), file);
+        if (file) {
+            ui.switchRow(g, getString(R.string.mac_exp_manual), getString(R.string.mac_exp_manual_detail),
+                    manual, (button, checked) -> {
+                        prefs.edit().putBoolean(MacExperiments.MANUAL, checked).apply();
+                        render();
+                    });
+        }
+        if (!manual) {
+            experimentSwitch(g, MacExperiments.BARRIERS, R.string.mac_exp_barriers, R.string.mac_exp_barriers_detail);
+            experimentSwitch(g, MacExperiments.FULL_AREA, R.string.mac_exp_area, R.string.mac_exp_area_detail);
+        }
+        experimentPicker(g, MacExperiments.SURFACES, MacExperiments.MODES, R.string.mac_exp_surfaces,
+                R.array.mac_exp_surfaces_options, R.string.mac_exp_surfaces_help);
+        if (!manual) {
+            experimentSwitch(g, MacExperiments.TAIL, R.string.mac_exp_tail, R.string.mac_exp_tail_detail);
+            experimentPicker(g, MacExperiments.PROFILE, MacExperiments.PROFILES, R.string.mac_exp_profile,
+                    R.array.mac_exp_profiles, R.string.mac_exp_profile_help);
+            experimentSwitch(g, MacExperiments.COHERENCE, R.string.mac_exp_coherence, R.string.mac_exp_coherence_detail);
+            experimentSwitch(g, MacExperiments.TRACE, R.string.mac_exp_trace, R.string.mac_exp_trace_detail);
+        }
+        row(g, getString(R.string.mac_exp_reset), getString(R.string.mac_exp_reset_detail),
+                v -> Dialogs.builder(this).setTitle(R.string.mac_exp_reset)
+                        .setMessage(R.string.mac_exp_reset_message)
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(R.string.mac_exp_reset, (d, which) -> {
+                            prefs.edit().clear().apply();
+                            render();
+                        }).show());
+    }
+
+    private void experimentSwitch(LinearLayout g, String key, int title, int detail) {
+        android.content.SharedPreferences prefs = Gpu.experiments(this);
+        ui.switchRow(g, getString(title), getString(detail), prefs.getBoolean(key, false),
+                (button, checked) -> prefs.edit().putBoolean(key, checked).apply());
+    }
+
+    private void experimentPicker(LinearLayout g, String key, String[] values, int title, int options, int help) {
+        android.content.SharedPreferences prefs = Gpu.experiments(this);
+        int current = MacExperiments.selection(values, prefs.getString(key, null));
+        String[] labels = getResources().getStringArray(options);
+        ui.row(g, getString(title), labels[current], help, v ->
+                ui.choose(getString(title), labels, current, which -> {
+                    prefs.edit().putString(key, values[which]).apply();
+                    render();
+                }));
     }
 
     private void controls() {

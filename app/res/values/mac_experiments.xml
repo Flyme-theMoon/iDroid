@@ -1,0 +1,37 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <bool name="mac_experiments_available">true</bool>
+    <string name="mac_experiments">Experimental features</string>
+    <string name="mac_exp_intro">Restart macOS to apply changes. Test one option at a time with the same windows and resolution.</string>
+    <string name="mac_exp_manual">Use saved GPU arguments</string>
+    <string name="mac_exp_manual_detail">Use gpu-host.args for GPU tests. Turn this off to use the switches here. Your file stays intact.</string>
+    <string name="mac_exp_barriers">Window edge synchronization</string>
+    <string name="mac_exp_barriers_detail">02b-03 · Check for fewer black edges when switching windows. Extra waits on the system Mali driver may reduce FPS.</string>
+    <string name="mac_exp_area">Full render area</string>
+    <string name="mac_exp_area_detail">02b-02 · Test whether black strips persist when the GPU uses the full render area. Individual draws still use their own bounds.</string>
+    <string name="mac_exp_surfaces">WindowServer display surfaces</string>
+    <string name="mac_exp_surfaces_help">05A · Drag the same window for 20 seconds in each mode and compare FPS. Linear pages may avoid an extra full-screen clear. Compressed requests the opposite setting. Original restores the preference from before this test on the next macOS boot. Restore it before changing builds.</string>
+    <string-array name="mac_exp_surfaces_options">
+        <item>Original setting</item>
+        <item>Linear · test smoother window dragging</item>
+        <item>Compressed · compare frame rates</item>
+    </string-array>
+    <string name="mac_exp_tail">Smaller transfer ranges</string>
+    <string name="mac_exp_tail_detail">07C · Limit cache work on short GPU transfers. Check for smoother scrolling and watch for stale images.</string>
+    <string name="mac_exp_profile">GPU stability profile</string>
+    <string name="mac_exp_profile_help">01 / 02 · Compare memory synchronization and command recording. Switch between D and C to test copied memory, or D and B to test recording. A and B may cause freezes on Mali. Save your work first. Automatic keeps the driver defaults.</string>
+    <string-array name="mac_exp_profiles">
+        <item>Automatic · driver defaults</item>
+        <item>A · Legacy sync, secondary recording</item>
+        <item>B · Copied heap sync, secondary recording</item>
+        <item>C · Legacy sync, inline recording</item>
+        <item>D · Copied heap sync, inline recording</item>
+    </string-array>
+    <string name="mac_exp_coherence">GPU memory counters</string>
+    <string name="mac_exp_coherence_detail">06 · Log which buffers need cache updates. Use this to compare transfer ranges.</string>
+    <string name="mac_exp_trace">Detailed rendering log</string>
+    <string name="mac_exp_trace_detail">02b · Record draws, frames and render areas to investigate black blocks. Logs grow quickly. Turn off for FPS tests.</string>
+    <string name="mac_exp_reset">Reset experiments</string>
+    <string name="mac_exp_reset_detail">Restore the original settings on the next macOS boot.</string>
+    <string name="mac_exp_reset_message">Clear all experiment choices? Saved GPU arguments will be used again if present. Restart macOS to restore the previous WindowServer setting.</string>
+</resources>

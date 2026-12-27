@@ -66,7 +66,19 @@ def output(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
-def prepare(app):
+def supports_experiments(host):
+    # A base-only repack or a previous GPU build cannot run the new controls.
+    if not host:
+        return False
+    library = (host / "lib/libreims_vgpu.so").read_bytes()
+    return all(key in library for key in (
+        b"M2V_PLAIN_WRITE_BARRIERS", b"REIMS_VGPU_STAGING_TAIL",
+        b"REIMS_VGPU_COPIED_HEAP_ESCAPES", b"M2V_SECONDARY_RENDER_PASS",
+        b"REIMS_VGPU_RENDER_AREA_HINT", b"REIMS_VGPU_COHERENCE_BREAKDOWN",
+        b"M2V_TRACE_RENDER_AREA"))
+
+
+def prepare(app, experiments=False):
     shutil.copytree(ROOT / "app", app)
     for path in app.rglob("*"):
         if path.suffix not in {".java", ".xml", ".c", ".h"}:
@@ -76,6 +88,8 @@ def prepare(app):
             s = s.replace(ORIGINAL.replace(".", sep), PACKAGE.replace(".", sep))
         if path.name == "AndroidManifest.xml":
             s = s.replace('android:label="iDroid"', 'android:label="PadLab"')
+        elif path.name == "mac_experiments.xml" and not experiments:
+            s = s.replace('name="mac_experiments_available">true', 'name="mac_experiments_available">false')
         elif path.name == "strings.xml":
             # Preserve names of the guest helper, upstream releases and trademark.
             s = re.sub(r'<string name="([^"]+)"[^>]*>.*?</string>',
@@ -134,7 +148,10 @@ def build(opts, tmp):
         raise SystemExit("Unexpected base package")
     print(next(line for line in cert.splitlines() if "SHA-256" in line))
     app = tmp / "app"
-    prepare(app)
+    experiments = supports_experiments(opts.gpu_host)
+    if not experiments:
+        print("Mac experiments hidden. Rebuild lib and host and pass --gpu-host for experiment controls.")
+    prepare(app, experiments)
     (tmp / "kernel").symlink_to(ROOT / "kernel", target_is_directory=True)
     version = output("git", "-C", ROOT, "rev-parse", "--short", "HEAD")
     code = output("git", "-C", ROOT, "rev-list", "--count", "HEAD")
@@ -156,6 +173,10 @@ def build(opts, tmp):
     run(tools / "aarch64-linux-android29-clang", "-O2", "-shared", "-fPIC", "-o", tmp / "panel.so",
         app / "jni/display.c", app / "jni/video.c", "-landroid", "-lnativewindow", "-llog", "-ldl")
     replacements = {PANEL: tmp / "panel.so"}
+    if experiments:
+        # The preinstalled fwprep does not implement reversible WindowServer overrides.
+        run(ROOT / "scripts/build-fwprep.sh", "android")
+        replacements["lib/arm64-v8a/libfwprep.so"] = ROOT / "build/android/fwprep"
     if opts.gpu_host:
         for path, name in [("bin/gpu-host", "libgpuhost.so"), ("lib/libreims_vgpu.so", "libreims_vgpu.so"),
                            ("bin/reims-vgpu-compile", "libreims_vgpu_compile.so")]:
