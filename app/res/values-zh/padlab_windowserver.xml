@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_mac_ws">窗口合成：线性显示页（实验）</string>
+    <string name="settings_mac_ws_detail">让 macOS 请求线性显示页而非压缩显示页。下次完整启动 macOS 时生效；关闭将恢复实验前设置。</string>
+    <string name="settings_mac_ws_unverified">尚无已验证的配置准备结果。</string>
+    <string name="settings_mac_ws_linear">上次准备：已写入线性显示偏好并回读验证。</string>
+    <string name="settings_mac_ws_already_linear">上次准备：实验之前已是线性偏好，本轮无 A/B 对照差异。</string>
+    <string name="settings_mac_ws_original">上次准备：保留原有偏好，未修改。</string>
+    <string name="settings_mac_ws_restored">上次准备：已恢复实验前偏好并回读验证。</string>
+    <string name="settings_mac_ws_external">上次准备：已保留外部修改，未能恢复实验前偏好。</string>
+    <string name="settings_mac_ws_preparing">配置准备结果尚未确认。</string>
+    <string name="settings_mac_ws_failed">上次配置准备未能验证。请勿将此轮计入有效 A/B 实验。</string>
+    <string name="settings_mac_ws_pending">所选模式与上次准备不同，需完整重启 macOS。</string>
+    <string name="settings_mac_ws_no_guest">安装 macOS 后可用。</string>
+</resources>

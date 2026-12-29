@@ -98,6 +98,8 @@ public final class SettingsActivity extends Activity {
                 if (rebuildIcons != null && (IconCache.REBUILD + Device.current(this).model).equals(key)
                         && rebuildIcons.isChecked() != prefs.getBoolean(key, false)) render();
                 if (MacTouchMode.changed(key)) refreshMacTouchIfVisible();
+                if (WindowServerExperiment.RESULT.equals(key) && page == Page.DISPLAY
+                        && Device.current(this) == Device.MAC) render();
                 // The iPad's Panel zoom can change from the panel's own zoom button: keep the
                 // switch and its explanation in step while Settings is open.
                 if (PanelView.PAD_ZOOM.equals(key) && page == Page.CONTROLS) render();  // the switch follows the panel's zoom button
@@ -185,7 +187,8 @@ public final class SettingsActivity extends Activity {
             if (page == Page.MAIN || page == Page.CONTROLS) {
                 if (desktopDetail != null) desktopDetail.setText(desktopSummary());
                 refreshMacTouchIfVisible();
-            } else if (page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
+            } else if ((page == Page.MAC_DESKTOP || page == Page.DISPLAY)
+                    && !isFinishing() && !isDestroyed()) render();
         }
         if (lanDetail != null) lanDetail.setText(lanSummary());
         if (locationDetail != null) locationDetail.setText(locationSummary());
@@ -875,6 +878,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.camera_wide) summaryRes = R.string.camera_wide_detail;
         else if (titleRes == R.string.settings_beta) summaryRes = R.string.settings_beta_detail;
         else if (titleRes == R.string.settings_performance) summaryRes = R.string.settings_performance_detail;
+        else if (titleRes == R.string.settings_mac_ws) summaryRes = R.string.settings_mac_ws_detail;
         else if (titleRes == R.string.settings_feedback) summaryRes = R.string.settings_feedback_detail;
         else if (titleRes == R.string.settings_logs) summaryRes = R.string.settings_logs_detail;
         else if (titleRes == R.string.logs_text) summaryRes = R.string.logs_text_detail;
@@ -1099,6 +1103,9 @@ public final class SettingsActivity extends Activity {
             }
             indexSetting(R.string.settings_mac_resolution,
                     "display resolution scale dpi 1920 1600 1440 1280 gpu 分辨率 缩放 显示",
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+            indexSetting(R.string.settings_mac_ws,
+                    "WindowServer IOSurface linear compression BGRA experiment 帧率 压缩 窗口合成 实验",
                     Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
         }
         indexSetting(R.string.settings_refresh,
@@ -1689,6 +1696,22 @@ public final class SettingsActivity extends Activity {
         ui.row(rate, getString(R.string.settings_refresh), getString(refresh.detail),
                 R.string.settings_refresh_help, v -> chooseRefreshMode(refresh));
         ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
+        if (current == Device.MAC) {
+            LinearLayout experiment = group(null);
+            String rootIdentity = WindowServerExperiment.installedRoot(this);
+            if (rootIdentity == null) {
+                row(experiment, getString(R.string.settings_mac_ws),
+                        getString(R.string.settings_mac_ws_no_guest), null);
+            } else {
+                ui.switchRow(experiment, getString(R.string.settings_mac_ws),
+                        getString(R.string.settings_mac_ws_detail),
+                        WindowServerExperiment.enabled(this, rootIdentity), (button, checked) -> {
+                            WindowServerExperiment.setEnabled(this, rootIdentity, checked);
+                            button.post(this::render);
+                        });
+                ui.footer(experiment, WindowServerExperiment.summary(this));
+            }
+        }
         if (Gpu.cpuChosen(this)) {
             // Chosen in the guide, where the GPU could not draw for iOS: turned off from here.
             final TextView zoomDetail = phoneZoomDetail;

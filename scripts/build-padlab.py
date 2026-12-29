@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Build PadLab locally with the installed build's guest assets and native payload.
+Always build the matching Android fwprep for the macOS experiment switch.
 Pass --gpu-host build/gpu/host to opt into a rebuilt host and its matching libraries.
 Never installs, updates or reads data from either app.
 """
@@ -25,6 +26,7 @@ BACKUP = Path.home() / ".local/state/padlab/signing-backup"
 # accepting a different base; repackaging a foreign payload would trust it.
 BASE_SHA256 = "74cd7ae62e660328e59d56d77a9596e036c8ae77f0a76292038d9d974c1b2a44"
 PANEL = "lib/arm64-v8a/libidroidpanel.so"
+FWPREP = "lib/arm64-v8a/libfwprep.so"
 BOOT = """// SPDX-License-Identifier: GPL-3.0-or-later
 package dev.moon.padlab;
 
@@ -64,6 +66,21 @@ def run(*args):
 
 def output(*args):
     return subprocess.check_output(args, text=True).strip()
+
+
+def fwprep_digest(binary):
+    data = binary.read_bytes()
+    if (len(data) < 64 or data[:6] != b"\x7fELF\x02\x01"
+            or int.from_bytes(data[18:20], "little") != 183
+            or b"padlab-ws-v1" not in data):
+        raise ValueError("Expected the new Android arm64 fwprep with padlab-ws-v1")
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_packaged_fwprep(apk, expected):
+    with zipfile.ZipFile(apk) as z:
+        if z.namelist().count(FWPREP) != 1 or hashlib.sha256(z.read(FWPREP)).hexdigest() != expected:
+            raise ValueError("Signed APK does not contain the freshly built Android fwprep")
 
 
 def prepare(app):
@@ -155,7 +172,12 @@ def build(opts, tmp):
         *sorted((tmp / "classes").rglob("*.class")), *jars)
     run(tools / "aarch64-linux-android29-clang", "-O2", "-shared", "-fPIC", "-o", tmp / "panel.so",
         app / "jni/display.c", app / "jni/video.c", "-landroid", "-lnativewindow", "-llog", "-ldl")
-    replacements = {PANEL: tmp / "panel.so"}
+    # Never silently reuse the old APK's helper. Build from the same checkout
+    # as the Java caller: a new flag passed to an old "job" can break startup.
+    run(ROOT / "scripts/build-fwprep.sh", "android")
+    fwprep = ROOT / "build/android/fwprep"
+    fwprep_sha = fwprep_digest(fwprep)
+    replacements = {PANEL: tmp / "panel.so", FWPREP: fwprep}
     if opts.gpu_host:
         for path, name in [("bin/gpu-host", "libgpuhost.so"), ("lib/libreims_vgpu.so", "libreims_vgpu.so"),
                            ("bin/reims-vgpu-compile", "libreims_vgpu_compile.so")]:
@@ -186,6 +208,8 @@ def build(opts, tmp):
     run("apksigner", "sign", "--ks", key, "--ks-pass", f"file:{password}",
         "--out", signed, tmp / "aligned.apk")
     run("apksigner", "verify", "--print-certs", signed)
+    check_packaged_fwprep(signed, fwprep_sha)
+    print(f"Packaged {FWPREP} SHA-256 {fwprep_sha}")
     if f"package: name='{PACKAGE}' " not in output("aapt2", "dump", "badging", signed):
         raise SystemExit("Bad application ID")
     result = OUT / ("padlab-transfer.apk" if opts.with_transfer else "padlab.apk")
