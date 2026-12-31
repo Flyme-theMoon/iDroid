@@ -24,4 +24,6 @@
 python3 Doc/b-check/summary.py Doc/b-check/mac-gpu-host.log
 ```
 
+如有同次采集的 reims-vgpu 时间线，可追加 `--trace 路径`，需要 JSON 报告时追加 `--json`。脚本逐行读取两份文件，仍会保留统计样本用于时间对齐和区间计算，内存占用会随有效样本数增长。
+
 设备复现步骤见清单 B 报告。PanVK 探测在该系统版本上会触发独立 GPU Host 进程崩溃，查阅已有复现栈无需再次执行。
