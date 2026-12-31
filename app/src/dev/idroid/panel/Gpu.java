@@ -607,7 +607,7 @@ final class Gpu {
     }
 
     static boolean experimentsAvailable(Context c, Device device) {
-        return device == Device.MAC && supportsHost()
+        return WindowServerExperiment.available(c, device) && supportsHost()
                 && c.getResources().getBoolean(R.bool.mac_experiments_available)
                 && new File(c.getApplicationInfo().nativeLibraryDir, HOST).isFile();
     }

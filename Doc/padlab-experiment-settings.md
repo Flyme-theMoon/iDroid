@@ -28,6 +28,12 @@ scripts/build-gpu.sh lib host
 python3 scripts/build-padlab.py --gpu-host build/gpu/host
 ```
 
-打包脚本检查 GPU 库中的实验参数，并在匹配时编译 Android fwprep 处理可回退的 05A 设置。仅复用原包、GPU 库缺少实验参数时，PadLab 会隐藏该栏。不要用只含界面的包测试。
+打包脚本检查 GPU 库中的实验参数。缺少匹配 GPU 库时，只显示 WindowServer 三档选择和上次准备结果。打包时始终编译并校验 Android fwprep。
 
 03 保护沿用平板分支原行为，未新增独立开关，也未重新引入已经撤回的 R3 填充复用实验。原有分辨率、刷新率和性能浮窗仍在同一设置页。
+
+## 统合版验证
+
+[05A 启动结果和回退](padlab-windowserver-experiment.md)与 GPU 参数独立。旧综合版写在 plist 内的回退记录会先恢复，再应用当前模式。12 月 29 日独立版的开关与记录也可以沿用。切换模式、恢复 R1 后都要完整重启 macOS。安全启动临时恢复原值，不清除下一次正常启动的选择。
+
+[离线分析工具](b-check/README.md)逐行处理 GPU Host 日志和 trace，不需要打开实时监听。

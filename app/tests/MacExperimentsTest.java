@@ -30,6 +30,16 @@ public final class MacExperimentsTest {
         }
         prefs.put(MacExperiments.SURFACES, "unknown");
         check(MacExperiments.surfaces(prefs).equals("original"));
+        String ws = "padlab-ws-v1 ";
+        for (String mode : MacExperiments.MODES) {
+            check(mode.equals(MacExperiments.verifiedResult(ws + mode + "\n", mode)));
+            check(MacExperiments.verifiedResult(ws + mode + "\nextra", mode) == null);
+            check(MacExperiments.verifiedResult("stale " + mode, mode) == null);
+        }
+        check(MacExperiments.verifiedResult(ws + "compressed", "linear") == null);
+        check(MacExperiments.verifiedResult(ws + "linear", "compressed") == null);
+        check("already-compressed".equals(MacExperiments.verifiedResult(ws + "already-compressed", "compressed")));
+        check("restored".equals(MacExperiments.verifiedResult(ws + "restored", "original")));
         String[] names = {"A", "B", "C", "D"};
         for (int i = 0; i < names.length; i++) {
             prefs.put(MacExperiments.PROFILE, names[i]);

@@ -11,6 +11,16 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+func padLabSurfaces(root, mode string) error {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	_, err = wsTransition(r, mode)
+	return err
+}
+
 func TestPadLabSurfaces(t *testing.T) {
 	const key = "CAEnableIOSurfaceCompression"
 	for _, initial := range []any{nil, true, false} {
@@ -98,7 +108,47 @@ func TestPadLabFreshRoot(t *testing.T) {
 	if err := padLabSurfaces(root, "original"); err != nil {
 		t.Fatal(err)
 	}
-	if prefs := readMacPlist(t, path); len(prefs) != 0 {
-		t.Fatalf("after restore: %v", prefs)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("should remove temporary plist", err)
+	}
+}
+
+func TestPadLabLegacyAndCompressed(t *testing.T) {
+	_, r := wsFixture(t)
+	seedWS(t, r, map[string]any{wsKey: false, "PadLabSurfaceOverride": map[string]any{"applied": false, "original": "unset"}}, plist.XMLFormat)
+	for _, mode := range []string{"compressed", "compressed", "linear", "compressed", "original"} {
+		got, err := wsTransition(r, mode)
+		if err != nil || (mode == "original" && got != "restored") || (mode != "original" && got != mode) {
+			t.Fatal(mode, got, err)
+		}
+	}
+	d, err := readWS(r)
+	if err != nil || d.state() != "no-key" || len(d.keys) != 0 {
+		t.Fatal(d, err)
+	}
+	seedWS(t, r, map[string]any{wsKey: true}, plist.BinaryFormat)
+	if got, err := wsTransition(r, "compressed"); got != "already-compressed" || err != nil {
+		t.Fatal(got, err)
+	}
+}
+
+func TestPadLabUpgradeRollback(t *testing.T) {
+	_, r := wsFixture(t)
+	seedWS(t, r, map[string]any{wsKey: false}, plist.BinaryFormat)
+	// Already active in the standalone build, without a Target field.
+	if err := wsAtomic(r, wsOwner, []byte(`{"Version":1,"Before":"no-key","Phase":"active"}`), 0600, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := wsTransition(r, "compressed"); err != nil || got != "compressed" {
+		t.Fatal(got, err)
+	}
+	wantWS(t, r, false, "restored")
+	if d, err := readWS(r); err != nil || d.state() != "no-key" {
+		t.Fatal(d, err)
+	}
+	seedWS(t, r, map[string]any{wsKey: true, "PadLabSurfaceOverride": map[string]any{"applied": false, "original": "unset"}}, plist.XMLFormat)
+	wantWS(t, r, false, "external")
+	if d, err := readWS(r); err != nil || d.state() != "true" || len(d.keys) != 1 {
+		t.Fatal(d, err)
 	}
 }

@@ -68,6 +68,8 @@ func main() {
 		err = watchTimerCmd()
 	case "job":
 		err = jobCmd(os.Args[2:])
+	case "padlab-ws":
+		err = padlabWSCmd(os.Args[2:])
 	case "locale":
 		err = localeCmd(os.Args[2:])
 	case "wifi":
@@ -100,6 +102,7 @@ func usage() {
        fwprep data -root DIR -ikernel PATH [-lockscreen] [-island-fill yes|no|keep]
        fwprep watch-timer < watch-timer-preferences
        fwprep job -root DIR [-packages] [-carplay] [-watch-companion] [-island-fill yes|no] [-lockscreen yes|no]
+       fwprep padlab-ws -root DIR -mode linear|compressed|original
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
        fwprep wifi -root DIR [-remove]
        fwprep sileo list

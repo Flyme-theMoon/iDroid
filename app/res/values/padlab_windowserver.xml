@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_mac_ws_unverified">No verified preference preparation yet.</string>
+    <string name="settings_mac_ws_linear">Last preparation: linear preference written and verified.</string>
+    <string name="settings_mac_ws_compressed">Last preparation: compressed preference written and verified.</string>
+    <string name="settings_mac_ws_already_linear">Last preparation: already linear before the experiment; no A/B contrast.</string>
+    <string name="settings_mac_ws_already_compressed">Last preparation: already compressed before the experiment; no A/B contrast.</string>
+    <string name="settings_mac_ws_original">Last preparation: original preference left unchanged.</string>
+    <string name="settings_mac_ws_restored">Last preparation: original preference restored and verified.</string>
+    <string name="settings_mac_ws_external">Last preparation: external change preserved; exact restoration was not possible.</string>
+    <string name="settings_mac_ws_preparing">Preference preparation not yet confirmed.</string>
+    <string name="settings_mac_ws_failed">Last preference preparation unverified. Do not count this run as a valid A/B test.</string>
+    <string name="settings_mac_ws_pending">The selected mode differs from the last preparation. A full macOS restart is needed.</string>
+    <string name="settings_mac_ws_no_guest">Available after macOS is installed.</string>
+</resources>

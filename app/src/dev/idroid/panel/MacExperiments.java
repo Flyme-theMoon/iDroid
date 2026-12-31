@@ -33,6 +33,23 @@ final class MacExperiments {
         return MODES[selection(MODES, prefs.get(SURFACES))];
     }
 
+    private static final String PREFIX = "padlab-ws-v1 ";
+
+    // Only accept the protocol's one canonical success line for the requested mode.
+    // An older helper may succeed at something unrelated or print a usage message.
+    static String verifiedResult(String line, String mode) {
+        if (!line.startsWith(PREFIX)) return null;
+        String result = line.substring(PREFIX.length());
+        if (result.endsWith("\n")) result = result.substring(0, result.length() - 1);
+        if (mode.equals("linear") || mode.equals("compressed")) {
+            return result.equals(mode) || result.equals("already-" + mode) || result.equals("external")
+                    ? result : null;
+        }
+        if (!mode.equals("original")) return null;
+        return result.equals("original") || result.equals("restored") || result.equals("external")
+                ? result : null;
+    }
+
     static boolean manual(Map<String, ?> prefs, boolean filePresent) {
         return filePresent && !Boolean.FALSE.equals(prefs.get(MANUAL));
     }

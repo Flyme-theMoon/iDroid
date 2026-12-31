@@ -216,6 +216,11 @@ final class Kernel {
         // Read once so a change during startup takes effect on the next boot.
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        // This is a macOS guest preference, not a GPU Host flag. A safe boot restores
+        // the original preference instead of applying the experiment.
+        boolean windowServer = WindowServerExperiment.available(c, device);
+        String windowServerRoot = windowServer ? WindowServerExperiment.rootIdentity(root) : null;
+        String surfaceMode = safe ? "original" : WindowServerExperiment.mode(c, windowServerRoot);
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
         boolean sileoSetting = !safe && device == Device.PHONE
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
@@ -254,6 +259,8 @@ final class Kernel {
             boolean lockScreen = device == Device.PHONE && !safe
                     && panelPrefs.getBoolean(LockScreen.LOCK_PREF, false);
             GuestFiles.install(c, root, camera, sileoSetting, islandFill, lockScreen);
+            if (windowServer)
+                WindowServerExperiment.prepare(c, root, windowServerRoot, surfaceMode);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };
@@ -685,6 +692,7 @@ final class Kernel {
                 c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
                         .remove(WatchActivity.AUTO_FLOAT).remove(NativeAlarms.ENABLED).apply();
             } else if (d == Device.MAC && name.equals("root")) {
+                WindowServerExperiment.forgetRoot(c);
                 IosFiles.rootsChanged(c);
             }
         }

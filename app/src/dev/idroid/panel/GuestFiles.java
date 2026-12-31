@@ -496,10 +496,8 @@ final class GuestFiles {
                 command.add(lockScreen);
             }
             Pin.wrap(command);  // S20: off the M5 cores (#1961)
-            ProcessBuilder job = new ProcessBuilder(command);
-            if (Gpu.experimentsAvailable(c, Device.current(c)))
-                job.environment().put("PADLAB_SURFACES", MacExperiments.surfaces(Gpu.experiments(c).getAll()));
-            Process p = job.redirectErrorStream(true)
+            Process p = new ProcessBuilder(command)
+                    .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();
             if (!BootWait.exited(p, 30)) p.destroy();

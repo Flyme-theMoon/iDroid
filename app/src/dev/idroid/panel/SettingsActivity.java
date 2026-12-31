@@ -98,6 +98,8 @@ public final class SettingsActivity extends Activity {
                 if (rebuildIcons != null && (IconCache.REBUILD + Device.current(this).model).equals(key)
                         && rebuildIcons.isChecked() != prefs.getBoolean(key, false)) render();
                 if (MacTouchMode.changed(key)) refreshMacTouchIfVisible();
+                if (WindowServerExperiment.RESULT.equals(key) && page == Page.DISPLAY
+                        && Device.current(this) == Device.MAC) render();
                 // The iPad's Panel zoom can change from the panel's own zoom button: keep the
                 // switch and its explanation in step while Settings is open.
                 if (PanelView.PAD_ZOOM.equals(key) && page == Page.CONTROLS) render();  // the switch follows the panel's zoom button
@@ -185,7 +187,8 @@ public final class SettingsActivity extends Activity {
             if (page == Page.MAIN || page == Page.CONTROLS) {
                 if (desktopDetail != null) desktopDetail.setText(desktopSummary());
                 refreshMacTouchIfVisible();
-            } else if (page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
+            } else if ((page == Page.MAC_DESKTOP || page == Page.DISPLAY)
+                    && !isFinishing() && !isDestroyed()) render();
         }
         if (lanDetail != null) lanDetail.setText(lanSummary());
         if (locationDetail != null) locationDetail.setText(locationSummary());
@@ -1161,9 +1164,11 @@ public final class SettingsActivity extends Activity {
                     R.drawable.ic_ui_home_display, indigo);
         }
 
+        if (WindowServerExperiment.available(this, current))
+            indexExperiment(R.string.mac_exp_surfaces, "05a WindowServer linear compressed 拖窗 帧率 实验性功能");
         if (Gpu.experimentsAvailable(this, current)) {
             indexExperiment(R.string.mac_experiments, "padlab gpu experimental features 实验性功能 黑块 帧率");
-            indexExperiment(R.string.mac_exp_surfaces, "05a fps linear compressed window drag 拖窗 帧率");
+
             boolean file = hasMacArguments();
             if (file) indexExperiment(R.string.mac_exp_manual, "gpu-host.args 参数");
             if (!MacExperiments.manual(Gpu.experiments(this).getAll(), file)) {
@@ -1743,6 +1748,8 @@ public final class SettingsActivity extends Activity {
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
         if (Gpu.experimentsAvailable(this, Device.current(this))) macExperiments();
+        else if (WindowServerExperiment.available(this, Device.current(this)))
+            surfacePicker(group(getString(R.string.mac_experiments)));
     }
 
     private void indexExperiment(int title, String keywords) {
@@ -1770,8 +1777,7 @@ public final class SettingsActivity extends Activity {
             experimentSwitch(g, MacExperiments.BARRIERS, R.string.mac_exp_barriers, R.string.mac_exp_barriers_detail);
             experimentSwitch(g, MacExperiments.FULL_AREA, R.string.mac_exp_area, R.string.mac_exp_area_detail);
         }
-        experimentPicker(g, MacExperiments.SURFACES, MacExperiments.MODES, R.string.mac_exp_surfaces,
-                R.array.mac_exp_surfaces_options, R.string.mac_exp_surfaces_help);
+        surfacePicker(g);
         if (!manual) {
             experimentSwitch(g, MacExperiments.TAIL, R.string.mac_exp_tail, R.string.mac_exp_tail_detail);
             experimentPicker(g, MacExperiments.PROFILE, MacExperiments.PROFILES, R.string.mac_exp_profile,
@@ -1784,6 +1790,7 @@ public final class SettingsActivity extends Activity {
                         .setMessage(R.string.mac_exp_reset_message)
                         .setNegativeButton(android.R.string.cancel, null)
                         .setPositiveButton(R.string.mac_exp_reset, (d, which) -> {
+                            WindowServerExperiment.select(this, WindowServerExperiment.installedRoot(this), "original");
                             // Clearing alone would reactivate a saved gpu-host.args file.
                             prefs.edit().clear()
                                     .putString(MacExperiments.PROFILE, "D")
@@ -1799,6 +1806,23 @@ public final class SettingsActivity extends Activity {
         android.content.SharedPreferences prefs = Gpu.experiments(this);
         ui.switchRow(g, getString(title), getString(detail), prefs.getBoolean(key, false),
                 (button, checked) -> prefs.edit().putBoolean(key, checked).apply());
+    }
+
+    private void surfacePicker(LinearLayout g) {
+        String identity = WindowServerExperiment.installedRoot(this);
+        String title = getString(R.string.mac_exp_surfaces);
+        if (identity == null) {
+            row(g, title, getString(R.string.settings_mac_ws_no_guest), null);
+            return;
+        }
+        int current = MacExperiments.selection(MacExperiments.MODES, WindowServerExperiment.mode(this, identity));
+        String[] labels = getResources().getStringArray(R.array.mac_exp_surfaces_options);
+        ui.row(g, title, labels[current], R.string.mac_exp_surfaces_help, v ->
+                ui.choose(title, labels, current, which -> {
+                    WindowServerExperiment.select(this, identity, MacExperiments.MODES[which]);
+                    render();
+                }));
+        ui.footer(g, WindowServerExperiment.summary(this));
     }
 
     private void experimentPicker(LinearLayout g, String key, String[] values, int title, int options, int help) {
