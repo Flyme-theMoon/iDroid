@@ -3038,6 +3038,10 @@ func ensureMacFramebufferPrefs(root string) error {
 // format and clear a page before each composite. Set the default in the
 // WindowServer domain, which is distinct from the lowercase framebuffer plist.
 func ensureMacLinearWindowServerSurfaces(root string) error {
+	if padLabBuild == "1" {
+		// The launcher applies the user's reversible choice after ordinary guest preparation.
+		return nil
+	}
 	const key = "CAEnableIOSurfaceCompression"
 	path := filepath.Join(root, "Library/Preferences/com.apple.WindowServer.plist")
 	raw, err := os.ReadFile(path)

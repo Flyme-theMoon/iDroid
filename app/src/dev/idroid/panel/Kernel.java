@@ -242,6 +242,9 @@ final class Kernel {
         // Read once so a change during startup takes effect on the next boot.
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        boolean padLabMac = WindowServerExperiment.available(c, device);
+        String wsRoot = padLabMac ? WindowServerExperiment.rootIdentity(root) : null;
+        String wsMode = safe ? "original" : WindowServerExperiment.mode(c, wsRoot);
         boolean camera = device != Device.VISION
                 && (device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true));
         // Keep --packages enabled on non-safe iOS/tvOS boots so first-time online bootstrap
@@ -288,6 +291,7 @@ final class Kernel {
                     && panelPrefs.getBoolean(LockScreen.LOCK_PREF, false);
             if (device != Device.VISION)
                 GuestFiles.install(c, root, camera, packages, islandFill, lockScreen);
+            if (padLabMac) WindowServerExperiment.prepare(c, root, wsRoot, wsMode);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };
@@ -815,6 +819,7 @@ final class Kernel {
                 c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
                         .remove(WatchActivity.AUTO_FLOAT).remove(NativeAlarms.ENABLED).apply();
             } else if (d == Device.MAC && name.equals("root")) {
+                if (WindowServerExperiment.available(c, d)) WindowServerExperiment.forgetRoot(c);
                 IosFiles.rootsChanged(c);
             }
         }

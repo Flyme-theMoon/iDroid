@@ -121,7 +121,7 @@ class SettingsActivity : ScreenActivity() {
     private val refresh = Runnable { runOnUiThread { changed() } }
     private val privilege = HostPrivilege.Listener { refresh.run() }
     private val elsewhere = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (MacTouchMode.changed(key) || key == PanelView.PAD_ZOOM || key == IconCache.REBUILD + model) changed()
+        if (key == WindowServerExperiment.RESULT || MacTouchMode.changed(key) || key == PanelView.PAD_ZOOM || key == IconCache.REBUILD + model) changed()
     }
     private val displays = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) = changed()

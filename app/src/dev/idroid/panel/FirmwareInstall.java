@@ -174,6 +174,7 @@ final class FirmwareInstall {
             // Before the rename, so that no moment has a root, the images and nothing to say so.
             if (local == null) cleanupMarker(firmware).createNewFile();
             if (!staging.renameTo(root)) throw new IOException("cannot rename " + staging);
+            if (WindowServerExperiment.available(context, device)) WindowServerExperiment.forgetRoot(context);
             finishCleanup(device, firmware);
             status.done = total();
             status.phase = Phase.DONE;

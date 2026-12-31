@@ -269,7 +269,10 @@ final class Gpu {
                 if (device == Device.VISION) Collections.addAll(cmd,
                         "--env", "IDROID_SHARED_TEXTURES=1",
                         "--env", "IDROID_VISION_MONO=1");
-                cmd.addAll(hostFlags(home));
+                List<String> extra = hostFlags(home);
+                if (WindowServerExperiment.available(c, device))
+                    extra = MacExperiments.hostFlags(experiments(c).getAll(), extra);
+                cmd.addAll(extra);
                 PhoneDisplay drawn = displayForAttempt(a, display, lighter, autoQuality);
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
@@ -634,6 +637,10 @@ final class Gpu {
             }
         }
         return order;
+    }
+
+    static android.content.SharedPreferences experiments(Context c) {
+        return c.getSharedPreferences(MacExperiments.PREFS, Context.MODE_PRIVATE);
     }
 
     static List<String> hostFlags(File home) {

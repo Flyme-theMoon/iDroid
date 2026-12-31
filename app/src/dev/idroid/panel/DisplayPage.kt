@@ -62,6 +62,86 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
         add(brightness(device))
         if (device == Device.MAC) add(mac())
         graphics(device)
+        if (WindowServerExperiment.available(a, device)) macExperiments()
+    }
+
+    private fun MutableList<Section>.macExperiments() {
+        val prefs = Gpu.experiments(a)
+        val saved = Gpu.hostFlags(Device.MAC.home(a)).isNotEmpty()
+        val manual = MacExperiments.manual(prefs.all, saved)
+        val root = WindowServerExperiment.installedRoot(a)
+        val modes = MacExperiments.MODES
+        val selected = MacExperiments.selection(modes, WindowServerExperiment.mode(a, root))
+        val surfaces = a.resources.getStringArray(R.array.mac_exp_surfaces_options)
+        add(Section(
+            header = text(R.string.mac_experiments),
+            footer = if (root == null) text(R.string.settings_mac_ws_no_guest) else WindowServerExperiment.summary(a),
+            items = listOf(ChoiceItem(
+                text(R.string.mac_exp_surfaces), surfaces[selected], { surfaces.map { Option(it) } }, selected,
+                note = text(R.string.mac_exp_surfaces_help), enabled = root != null,
+                keywords = "PadLab 05A WindowServer linear compressed 实验性功能 线性 拖窗",
+            ) {
+                WindowServerExperiment.select(a, root, modes[it])
+                a.changed()
+            }),
+        ))
+        fun toggle(key: String, title: Int, detail: Int, keywords: String, default: Boolean = false) {
+            add(Section(
+                footer = text(detail),
+                items = listOf(SwitchItem(text(title), prefs.getBoolean(key, default), keywords) {
+                    prefs.edit().putBoolean(key, it).apply()
+                    a.changed()
+                }),
+            ))
+        }
+        if (saved) toggle(MacExperiments.MANUAL, R.string.mac_exp_manual, R.string.mac_exp_manual_detail, "gpu-host.args", true)
+        if (!manual) {
+            val profiles = a.resources.getStringArray(R.array.mac_exp_profiles)
+            val current = MacExperiments.selection(MacExperiments.PROFILES, prefs.getString(MacExperiments.PROFILE, null))
+            val afbcModes = a.resources.getStringArray(R.array.mac_exp_afbc_options)
+            val afbcCurrent = MacExperiments.selection(MacExperiments.AFBC_MODES, prefs.getString(MacExperiments.AFBC, null))
+            add(Section(
+                footer = text(R.string.mac_exp_intro),
+                items = listOf(
+                    ChoiceItem(
+                        text(R.string.mac_exp_profile), profiles[current], { profiles.map { Option(it) } }, current,
+                        note = text(R.string.mac_exp_profile_help), keywords = "01 02 稳定性 D",
+                    ) {
+                        prefs.edit().putString(MacExperiments.PROFILE, MacExperiments.PROFILES[it]).apply()
+                        a.changed()
+                    },
+                    ChoiceItem(
+                        text(R.string.mac_exp_afbc), afbcModes[afbcCurrent], { afbcModes.map { Option(it) } }, afbcCurrent,
+                        note = text(R.string.mac_exp_afbc_help), keywords = "AFBC 压缩 模糊 毛玻璃 Mali r49p1",
+                    ) {
+                        prefs.edit().putString(MacExperiments.AFBC, MacExperiments.AFBC_MODES[it]).apply()
+                        a.changed()
+                    },
+                ),
+            ))
+            toggle(MacExperiments.BARRIERS, R.string.mac_exp_barriers, R.string.mac_exp_barriers_detail, "02b-03 黑块 同步")
+            toggle(MacExperiments.FULL_AREA, R.string.mac_exp_area, R.string.mac_exp_area_detail, "02b-02 黑边 渲染区域")
+            toggle(MacExperiments.TAIL, R.string.mac_exp_tail, R.string.mac_exp_tail_detail, "07C staging 缓存")
+            toggle(MacExperiments.AHB_POOL, R.string.mac_exp_ahb_pool, R.string.mac_exp_ahb_pool_detail,
+                "AHardwareBuffer DMA-BUF 零拷贝 共享内存池")
+            toggle(MacExperiments.COHERENCE, R.string.mac_exp_coherence, R.string.mac_exp_coherence_detail, "06 内存")
+            toggle(MacExperiments.TRACE, R.string.mac_exp_trace, R.string.mac_exp_trace_detail, "02b trace 日志")
+        }
+        add(Section(
+            footer = text(R.string.mac_exp_reset_detail),
+            items = listOf(action(R.string.mac_exp_reset, "R1 重置 实验基线") {
+                Dialogs.builder(a).setTitle(R.string.mac_exp_reset)
+                    .setMessage(R.string.mac_exp_reset_message)
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(R.string.mac_exp_reset) { _, _ ->
+                        WindowServerExperiment.select(a, root, "original")
+                        prefs.edit().clear().putString(MacExperiments.PROFILE, "D")
+                            .putBoolean(MacExperiments.MANUAL, false).apply()
+                        a.changed()
+                        android.widget.Toast.makeText(a, R.string.mac_exp_reset_done, android.widget.Toast.LENGTH_LONG).show()
+                    }.show()
+            }),
+        ))
     }
 
     private fun appearance() = Section(

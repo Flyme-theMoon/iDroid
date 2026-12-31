@@ -81,6 +81,8 @@ func main() {
 		err = decryptCmd(os.Args[2:])
 	case "watch-timer":
 		err = watchTimerCmd()
+	case "padlab-ws":
+		err = padlabWSCmd(os.Args[2:])
 	case "job":
 		err = jobCmd(os.Args[2:])
 	case "locale":

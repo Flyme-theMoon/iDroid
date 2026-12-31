@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="settings_mac_ws_unverified">尚無已驗證的設定準備結果。</string>
+    <string name="settings_mac_ws_linear">上次準備：已寫入線性顯示偏好並回讀驗證。</string>
+    <string name="settings_mac_ws_compressed">上次準備：已寫入壓縮顯示偏好並回讀驗證。</string>
+    <string name="settings_mac_ws_already_linear">上次準備：實驗前已是線性偏好，本輪無 A/B 對照差異。</string>
+    <string name="settings_mac_ws_already_compressed">上次準備：實驗前已是壓縮偏好，本輪無 A/B 對照差異。</string>
+    <string name="settings_mac_ws_original">上次準備：保留原有偏好，未修改。</string>
+    <string name="settings_mac_ws_restored">上次準備：已還原實驗前偏好並回讀驗證。</string>
+    <string name="settings_mac_ws_external">上次準備：已保留外部修改，無法還原實驗前偏好。</string>
+    <string name="settings_mac_ws_preparing">設定準備結果尚未確認。</string>
+    <string name="settings_mac_ws_failed">上次設定準備未能驗證。請勿將此輪計入有效 A/B 實驗。</string>
+    <string name="settings_mac_ws_pending">所選模式與上次準備不同，需完整重新啟動 macOS。</string>
+    <string name="settings_mac_ws_no_guest">安裝 macOS 後可用。</string>
+</resources>

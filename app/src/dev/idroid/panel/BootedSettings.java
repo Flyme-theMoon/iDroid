@@ -36,6 +36,11 @@ final class BootedSettings {
             now.put("alarms", "" + panel.getBoolean(NativeAlarms.ENABLED, false));
             now.put("home_cores", "" + panel.getBoolean(Kernel.HOME_CORES, false));
         } else if (device == Device.MAC) {
+            if (WindowServerExperiment.available(c, device)) {
+                now.put("padlab_gpu", MacExperiments.hostFlags(Gpu.experiments(c).getAll(),
+                        Gpu.hostFlags(device.home(c))).toString());
+                now.put("padlab_ws", WindowServerExperiment.mode(c, WindowServerExperiment.installedRoot(c)));
+            }
             now.put("orientation", Device.MacOrientation.current(c).name());
             now.put("resolution", Device.MacResolutionCap.current(c).name());
             MacDesktop.Config desktop = MacDesktopPrefs.load(c);
