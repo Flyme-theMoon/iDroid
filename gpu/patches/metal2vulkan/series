@@ -120,3 +120,8 @@ Runtime-clamp-maxFragmentDualSrcAttachments-to-1-on-.patch
 Runtime-avoid-capture-replay-on-Samsung-drivers.patch
 Runtime-choose-the-zero-source-memory-type-from-its-.patch
 Skip-occupancy-checks-for-border-safe-plain-2D-float.patch
+PadLab-allow-an-explicit-secondary-render-pass-overr.patch
+Runtime-trace-final-Vulkan-render-areas-on-request.patch
+Runtime-test-barriers-after-plain-writes-on-ordered-.patch
+PadLab-allow-overriding-OptimalColorAfbc-for-testing.patch
+PadLab-opt-in-to-AHB-shared-pool-fallback.patch

@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 21:35:33 +0800
+Subject: [PATCH] Runtime: trace final Vulkan render areas on request
+
+M2V_TRACE_RENDER_AREA=1 logs the pre-alignment rectangle and the rectangle actually encoded for object and dynamic begins, alongside the reach, first colour ID and host time. This diagnostic does not change render state or request any timestamp queries.
+
+Upstream-Status: Pending
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       |  4 ++-
+ crates/metal2vulkan-runtime/src/pass_trace.rs | 28 +++++++++++++++++++
+ .../metal2vulkan-runtime/src/render_pass.rs   |  8 ++----
+ .../src/tests/one_path.rs                     |  5 ++++
+ 4 files changed, 39 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index a3e33b83a6dd58f7c8a326dfa0bbcf2de3eee1ce..962364a5e3c49901e7ff3979e20c57364f0860ca 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1823,8 +1823,9 @@ impl Pass {
+             .stencil
+             .as_ref()
+             .map(|t| info(t, discard.stencil, resumed || apart));
++        let requested = self.area_for_stores(discard);
+         let area = align_render_area(
+-            self.area_for_stores(discard),
++            requested,
+             vk::Extent2D {
+                 width: REACH,
+                 height: REACH,
+@@ -1842,6 +1843,7 @@ impl Pass {
+         if let Some(stencil) = &stencil {
+             info = info.stencil_attachment(stencil);
+         }
++        crate::pass_trace::render_area("dynamic", self, requested, info.render_area);
+         // SAFETY: as the caller states; the render area (`reach`) lies inside every attachment,
+         // and every draw's scissor inside Metal's area, which lies inside it; each attachment and
+         // resolve is a view of one level and the pass's layers of its image, at most the device's
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index e2caa6021fdbb6a74e412d7af84c004136a318bb..15ce125ee97da41120bde11899bfd0067dae142b 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -29,6 +29,34 @@ pub(crate) struct Trace {
+     truncated: bool,
+ }
+ 
++/// Report the actual rectangle from each Vulkan begin, including resumes. Independent of
++/// timestamp sampling, so enabling this diagnostic never allocates queries or changes draws.
++pub(crate) fn render_area(path: &str, pass: &Pass, requested: vk::Rect2D, actual: vk::Rect2D) {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    if !*ENABLED.get_or_init(|| std::env::var("M2V_TRACE_RENDER_AREA").as_deref() == Ok("1")) {
++        return;
++    }
++    let [w, h] = pass.reach;
++    let first = pass
++        .colors
++        .first()
++        .and_then(Option::as_ref)
++        .map(|t| t.texture.gpu_resource_id().index);
++    let line = format!(
++        "m2v-area time={} path={path} reach={w}x{h} requested={},{}+{}x{} actual={},{}+{}x{} color0={first:?}\n",
++        times::host_time(),
++        requested.offset.x,
++        requested.offset.y,
++        requested.extent.width,
++        requested.extent.height,
++        actual.offset.x,
++        actual.offset.y,
++        actual.extent.width,
++        actual.extent.height,
++    );
++    let _ = std::io::stderr().lock().write_all(line.as_bytes());
++}
++
+ fn sampled() -> bool {
+     static STEP: OnceLock<usize> = OnceLock::new();
+     static NEXT: AtomicUsize = AtomicUsize::new(0);
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 5348515c3121a58f740d34d832f1432d8a7abb3a..f963b020598b206f11ee58bb6a21037125bb4e1b 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -1103,16 +1103,14 @@ impl Begun {
+         contents: vk::SubpassContents,
+     ) {
+         let held = &self.held;
+-        let area = crate::pass::align_render_area(
+-            pass.area_for_stores(discard),
+-            object.granularity,
+-            pass.reach,
+-        );
++        let requested = pass.area_for_stores(discard);
++        let area = crate::pass::align_render_area(requested, object.granularity, pass.reach);
+         let info = vk::RenderPassBeginInfo::default()
+             .render_pass(object.pass)
+             .framebuffer(held.framebuffer.framebuffer)
+             .render_area(area)
+             .clear_values(&self.clears);
++        crate::pass_trace::render_area("object", pass, requested, info.render_area);
+         let contents = vk::SubpassBeginInfo::default().contents(contents);
+         *lock(&held.open) = Some(Arc::clone(object));
+         let _recording = lock(&object.recording);
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 5a84b59b8ca047662ccfb8c18ad90c849c82e543..352ef3037c34dba55e57dcfbe8bfea620f64fd09 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -108,6 +108,11 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/device.rs",
+         "let panvk = queried.vulkan12.driver_id == vk::DriverId::MESA_PANVK;",
+     ),
++    // Diagnostics only: report the render area after the rendering path is selected.
++    (
++        "metal2vulkan-runtime/src/pass_trace.rs",
++        "if !*ENABLED.get_or_init(|| std::env::var(\"M2V_TRACE_RENDER_AREA\").as_deref() == Ok(\"1\")) {",
++    ),
+     // Unified memory, decided by Vulkan's device type alone (rule 2).
+     (
+         "metal2vulkan-runtime/src/device.rs",

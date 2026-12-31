@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 20:02:44 +0800
+Subject: [PATCH] PadLab: allow overriding OptimalColorAfbc for testing
+
+Add opt-in M2V_PADLAB_AFBC={default,private,allow} so Xiaomi Pad 7S Pro (Mali r49p1) can A/B test re-enabling AFBC on newer upstream metal2vulkan without changing default upstream behavior.
+
+Upstream-Status: Inappropriate [PadLab opt-in experiment]
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 27 ++++++++-
+ .../src/tests/one_path.rs                     |  1 +
+ crates/metal2vulkan-runtime/src/texture.rs    | 55 ++++++++++++++++++-
+ 3 files changed, 80 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index c7650fc952d13d9b7925574f4d841b05966ea530..2a3a44c3712f003268b20dfb2cd9f5189ea2cdd2 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -244,6 +244,18 @@ impl Role {
+     }
+ }
+ 
++/// PadLab opt-in override for [`floor::DriverBug::OptimalColorAfbc`] (`M2V_PADLAB_AFBC`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum AfbcOverride {
++    /// Keep the driver-bug table's `OptimalColorAfbc` workaround unchanged.
++    Default,
++    /// Allow AFBC on single-format, non-storage Private pooled textures; keep the workaround on
++    /// Heap, Shared/Managed, mutable-format, and storage images.
++    Private,
++    /// Skip the `OptimalColorAfbc` workaround completely.
++    Allow,
++}
++
+ /// Whether this thread is one of `core`'s completion side, which run its handlers and its listeners.
+ pub(crate) fn on_completion_thread(core: &Arc<Core>) -> bool {
+     role(core).completes()
+@@ -352,6 +364,7 @@ pub(crate) struct Core {
+     pub(crate) raster_order_all: bool,
+     pub(crate) plain_write_barriers: bool,
+     pub(crate) secondary_override: Option<bool>,
++    pub(crate) afbc_override: AfbcOverride,
+     /// `core.shader_clip_distance` enabled on this device: required for the render encoder's
+     /// depth-range folding twin (`render_encoder.rs`).
+     pub(crate) shader_clip_distance: bool,
+@@ -894,9 +907,20 @@ impl Device {
+                 &options.extensions,
+             )
+         };
+-        let avoid_optimal_color_afbc = capabilities
++        let afbc_override = match std::env::var("M2V_PADLAB_AFBC").as_deref() {
++            Ok("allow") => AfbcOverride::Allow,
++            Ok("private") => AfbcOverride::Private,
++            _ => AfbcOverride::Default,
++        };
++        let has_afbc_bug = capabilities
+             .driver_bugs
+             .contains(&floor::DriverBug::OptimalColorAfbc);
++        if afbc_override != AfbcOverride::Default {
++            eprintln!(
++                "metal2vulkan: M2V_PADLAB_AFBC={afbc_override:?} (driver_bug_optimal_color_afbc={has_afbc_bug})"
++            );
++        }
++        let avoid_optimal_color_afbc = has_afbc_bug && afbc_override != AfbcOverride::Allow;
+         let mut image_compression_control =
+             vk::PhysicalDeviceImageCompressionControlFeaturesEXT::default();
+         let mut avoid_optimal_color_afbc_via_ext = false;
+@@ -1268,6 +1292,7 @@ impl Device {
+                 Ok("1") => Some(true),
+                 _ => None,
+             },
++            afbc_override,
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
+             render_passes,
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index da12ac6dc3a03120c181dfe1109dddaa09c99bb2..d985c8b64696b2a819572b7a78cc835d28c72fe6 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -96,6 +96,7 @@ const ALLOWED: &[(&str, &str)] = &[
+     ),
+     ("metal2vulkan-runtime/src/device.rs", "secondary_override: match std::env::var(\"M2V_SECONDARY_RENDER_PASS\").as_deref() {"),
+     ("metal2vulkan-runtime/src/device.rs", "&& std::env::var(\"M2V_PLAIN_WRITE_BARRIERS\").as_deref() == Ok(\"1\"),"),
++    ("metal2vulkan-runtime/src/device.rs", "let afbc_override = match std::env::var(\"M2V_PADLAB_AFBC\").as_deref() {"),
+     // Measured Mali policies in iDroid. Non-coherent host imports require a verified
+     // in-place mapping and active cache maintenance (#549, #2483). Giving every pipeline
+     // raster order avoids tile drains on Arm but serializes unrelated draws on Qualcomm
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 39c181ef801a576f1ae192abacfdf95a26077416..81cc697ea64e945663ac2cb95664e7341a995bbd 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -8405,6 +8405,51 @@ struct Unbound {
+     created: u64,
+ }
+ 
++/// Whether to disable AFBC on a candidate 2D color OPTIMAL image under
++/// [`DriverBug::OptimalColorAfbc`], honouring PadLab's opt-in `M2V_PADLAB_AFBC` override.
++fn disable_optimal_color_afbc(
++    has_bug: bool,
++    mode: crate::device::AfbcOverride,
++    pooled: bool,
++    storage_mode: StorageMode,
++    flags: vk::ImageCreateFlags,
++    usage: vk::ImageUsageFlags,
++) -> bool {
++    if !has_bug {
++        return false;
++    }
++    match mode {
++        crate::device::AfbcOverride::Default => true,
++        crate::device::AfbcOverride::Allow => false,
++        crate::device::AfbcOverride::Private => {
++            !(pooled
++                && storage_mode == StorageMode::Private
++                && !flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT)
++                && !usage.contains(vk::ImageUsageFlags::STORAGE))
++        }
++    }
++}
++
++#[cfg(test)]
++mod padlab_afbc_tests {
++    use super::*;
++    use crate::device::AfbcOverride;
++
++    #[test]
++    fn afbc_override_modes_gate_optimal_color_afbc() {
++        let plain_flags = vk::ImageCreateFlags::empty();
++        let plain_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
++        assert!(!disable_optimal_color_afbc(false, AfbcOverride::Default, true, StorageMode::Private, plain_flags, plain_usage));
++        assert!(disable_optimal_color_afbc(true, AfbcOverride::Default, true, StorageMode::Private, plain_flags, plain_usage));
++        assert!(!disable_optimal_color_afbc(true, AfbcOverride::Allow, false, StorageMode::Shared, vk::ImageCreateFlags::MUTABLE_FORMAT, vk::ImageUsageFlags::STORAGE));
++        assert!(!disable_optimal_color_afbc(true, AfbcOverride::Private, true, StorageMode::Private, plain_flags, plain_usage));
++        assert!(disable_optimal_color_afbc(true, AfbcOverride::Private, false, StorageMode::Private, plain_flags, plain_usage));
++        assert!(disable_optimal_color_afbc(true, AfbcOverride::Private, true, StorageMode::Shared, plain_flags, plain_usage));
++        assert!(disable_optimal_color_afbc(true, AfbcOverride::Private, true, StorageMode::Private, vk::ImageCreateFlags::MUTABLE_FORMAT, plain_usage));
++        assert!(disable_optimal_color_afbc(true, AfbcOverride::Private, true, StorageMode::Private, plain_flags, plain_usage | vk::ImageUsageFlags::STORAGE));
++    }
++}
++
+ impl Parts {
+     /// The image as `bind` has it, and what the device asks of its memory.
+     ///
+@@ -8424,8 +8469,14 @@ impl Parts {
+         let mut compression =
+             vk::ImageCompressionControlEXT::default().flags(vk::ImageCompressionFlagsEXT::DISABLED);
+         let mut info = image_info(d, shape, plan, &mut list);
+-        if core.has_bug(crate::floor::DriverBug::OptimalColorAfbc)
+-            && matches!(bind, Bind::Pooled | Bind::Heap { .. })
++        if disable_optimal_color_afbc(
++            core.has_bug(crate::floor::DriverBug::OptimalColorAfbc),
++            core.afbc_override,
++            matches!(bind, Bind::Pooled),
++            d.storage_mode,
++            info.flags,
++            info.usage,
++        ) && matches!(bind, Bind::Pooled | Bind::Heap { .. })
+             && info.tiling == vk::ImageTiling::OPTIMAL
+             && info.image_type == vk::ImageType::TYPE_2D
+             && info.samples == vk::SampleCountFlags::TYPE_1

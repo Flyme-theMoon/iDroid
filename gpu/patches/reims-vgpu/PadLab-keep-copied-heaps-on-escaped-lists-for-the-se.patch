@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:28:11 +0800
+Subject: [PATCH] PadLab: keep copied heaps on escaped lists for the selected
+ profile
+
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/heap.rs | 6 ++++++
+ crates/reims-vgpu/src/graphics/decode/escape.rs  | 6 ++++++
+ crates/reims-vgpu/src/graphics/decode/mod.rs     | 4 +++-
+ 3 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+index 7da9dbaf2771d143dddebcd50195837d8550c9e8..5a926e122b4f6cff5494421807d459e3bd1fa90e 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+@@ -601,6 +601,12 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
+     }
+ 
+     fn non_coherent_import(&self) -> Option<crate::core::platform::command::EscapedCopy> {
++        static COPIES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        if *COPIES.get_or_init(|| std::env::var("REIMS_VGPU_COPIED_HEAP_ESCAPES").as_deref() == Ok("1")) {
++            if let Some(copy) = &self.copied {
++                return Some(copy.clone());
++            }
++        }
+         self.escaped_import
+             .as_ref()
+             .map(|import| Arc::clone(import) as crate::core::platform::command::EscapedCopy)
+diff --git a/crates/reims-vgpu/src/graphics/decode/escape.rs b/crates/reims-vgpu/src/graphics/decode/escape.rs
+index 89f293f981734a6ed5e4a7766ad6f060cc69cacd..9080b4117496af9175a80f66f1d12ddfc62647ac 100644
+--- a/crates/reims-vgpu/src/graphics/decode/escape.rs
++++ b/crates/reims-vgpu/src/graphics/decode/escape.rs
+@@ -320,6 +320,12 @@ impl Listed {
+     }
+ }
+ 
++impl Clone for Listed {
++    fn clone(&self) -> Self {
++        Self::new(&self.escapes, Arc::clone(&self.copy))
++    }
++}
++
+ impl Drop for Listed {
+     /// The buffer gone: its copy off its process's escaped copies.
+     fn drop(&mut self) {
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 41cb30c657023d0359c7f771fdeb74787fa6b401..e847d7a4c7efe8ea17fb1b7b563badfe8e25d0d3 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -5911,9 +5911,11 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     }
+                     (None, None) => None,
+                 };
+-                let entry = Entry::of(ObjHandle::Buffer(buffer))
++                let mut entry = Entry::of(ObjHandle::Buffer(buffer))
+                     .over(span)
+                     .with_bytes(bytes);
++                // Keep the registration alive when the parent heap is released first.
++                entry.listed = self.entry(m.heap_obj_id).and_then(|e| e.listed.clone());
+                 self.store(m.obj_id, entry);
+                 Ok(())
+             }

@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:28:11 +0800
+Subject: [PATCH] PadLab: allow an explicit secondary render pass override
+
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs         | 6 ++++++
+ crates/metal2vulkan-runtime/src/render_encoder.rs | 6 ++++--
+ 2 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index b36ae353355f96c0e20f38b0d00f340973e45ab4..f79bd2b1a918972b1402cfda03fef262fbd7a542 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -350,6 +350,7 @@ pub(crate) struct Core {
+     /// flag costs Mali's fine meshes nothing measurable (iOS's Mercury wallpaper), where
+     /// Qualcomm's driver serializes them (#1613), so it stays off there.
+     pub(crate) raster_order_all: bool,
++    pub(crate) secondary_override: Option<bool>,
+     /// `core.shader_clip_distance` enabled on this device: required for the render encoder's
+     /// depth-range folding twin (`render_encoder.rs`).
+     pub(crate) shader_clip_distance: bool,
+@@ -1259,6 +1260,11 @@ impl Device {
+             loop_enable,
+             avoid_multisample_tile_read,
+             raster_order_all: capabilities.raster_order && arm_proprietary,
++            secondary_override: match std::env::var("M2V_SECONDARY_RENDER_PASS").as_deref() {
++                Ok("0") => Some(false),
++                Ok("1") => Some(true),
++                _ => None,
++            },
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
+             render_passes,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index bf09c95c230a1d3b99117e64d8789661de164dfb..2ee0be2c4ac2de184b5844f887f6173a9e57a63e 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -7316,10 +7316,12 @@ impl RenderCommandEncoder {
+         if !self.begun && !self.discard.is_empty() && !generated {
+             // The pass's first barrier goes into the primary, ahead of the rendering.
+             self.flush_away();
+-            let secondary = if let Some(objects) = &self.pass.objects {
++            let secondary = if self.core.secondary_override == Some(false) {
++                None
++            } else if let Some(objects) = &self.pass.objects {
+                 let inheritance = objects.inheritance();
+                 self.building().secondary(&inheritance)?
+-            } else if !self
++            } else if self.core.secondary_override == Some(true) || !self
+                 .core
+                 .has_bug(crate::floor::DriverBug::SecondaryInDynamicRendering)
+             {

@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:23:57 +0800
+Subject: [PATCH] graphics: bind short views for staged surface tails on
+ request
+
+The pool keeps full 16 MiB pieces even for a small surface. The runtime
+uses the entire bound buffer for Shared cache maintenance. Under
+REIMS_VGPU_STAGING_TAIL=1, bind a view of the last packed piece at its
+existing 64 KiB granularity, leaving the mapping and spare intact.
+
+Keep the full binding on circulating downloads, during call recording and
+if the view cannot be created. Count excluded capacity separately from
+the runtime's actual flush and invalidate bytes.
+
+Upstream-Status: Inappropriate [PadLab opt-in experiment]
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ .../src/core/platform/resource.rs             |  5 +++
+ .../src/rt_platform/buffer.rs                 | 37 ++++++++++++++++-
+ .../src/graphics/decode/surface_cache.rs      | 40 ++++++++++++++++++-
+ 3 files changed, 78 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index 1515ab9c34d2cb40df70015570860bd97e2a2eed..84266ef53acca1f24adbe9341c4d5c60c763fe59 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -82,6 +82,11 @@ pub trait Buffer<P: Platform>: GpuResource<P> {
+     fn gpu_address(&self) -> u64;
+     /// sel: length
+     fn length(&self) -> u64;
++    /// A shorter view of the same mapped scratch bytes for a staged copy. Keep the
++    /// original buffer for the CPU and for reuse. None keeps the full GPU binding.
++    fn scratch_prefix(&self, _length: u64) -> Option<P::Buffer> {
++        None
++    }
+     /// sel: newTextureWithDescriptor:offset:bytesPerRow:
+     fn new_texture(
+         &self,
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 9d7f8320293f39f1186ad7b9ae86188f5e7963ed..d84e3a9add0752bbae302eade12ea4c96e7f1ee6 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -14,7 +14,7 @@
+ //! ahead of the next command buffer, the platform zeroes a Managed buffer's own bytes (counted by
+ //! the byte, [`ZEROED_BYTES_CODE`], with a heap's it zeroes, `super::heap`), and rt its device
+ //! copy: rt says nothing of a block's bytes as it is taken. The buffer holds its blocks; the
+-//! platform's handles of them go as it is made.
++//! platform's handles of them go as it is made, except for scratch blocks kept for prefix views.
+ //!
+ //! **A pinned address.** The guest picks a buffer's GPU address (`setPinnedGPUAddress:`), and rt
+ //! places no buffer at a chosen address: a buffer's address is Vulkan's device address. A pinned
+@@ -634,6 +634,8 @@ const MANAGED: u64 = 1;
+ pub struct RtBuffer {
+     /// rt's buffer: a deferred one's from its first use (the module's docs, "Deferred memory").
+     rt: OnceLock<rt::Buffer>,
++    /// Keep the claim so rt can place shorter, unzeroed views on this scratch block.
++    scratch_block: OnceLock<rt::Block>,
+     /// A deferred buffer's make, `None` for any other.
+     deferred: Option<Deferred>,
+     /// The device that made it.
+@@ -678,6 +680,7 @@ impl RtBuffer {
+     /// not deferred, not exported and with no deallocator: what every maker starts from.
+     fn over(device: &RtObj<RtDevice>, rt: OnceLock<rt::Buffer>, options: u64) -> RtBuffer {
+         RtBuffer {
++            scratch_block: OnceLock::new(),
+             named: super::fault::Named::default(),
+             rt,
+             deferred: None,
+@@ -1477,7 +1480,18 @@ pub fn scratch_of_length(
+     crate::answer::count_measure_by(SCRATCH_BUFFER_NS_CODE, split.buffer);
+     crate::answer::count_measure_by(SCRATCH_BUFFER_MAX_NS_CODE, over);
+     match made {
+-        Ok(made) => Some(buffer(device, made, o.answered)),
++        Ok(made) => {
++            let scratch = buffer(device, made, o.answered);
++            // The call recorder must see the same object at creation and at each blit.
++            static PREFIX: OnceLock<bool> = OnceLock::new();
++            if *PREFIX
++                .get_or_init(|| std::env::var("REIMS_VGPU_STAGING_TAIL").as_deref() == Ok("1"))
++                && !crate::recorder::on()
++            {
++                let _ = scratch.scratch_block.set(block);
++            }
++            Some(scratch)
++        }
+         Err(error) => {
+             rt_refused(sel, &error);
+             None
+@@ -4035,6 +4049,25 @@ impl GpuResource<RtPlatform> for RtObj<RtBuffer> {
+ }
+ 
+ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
++    fn scratch_prefix(&self, length: u64) -> Option<RtObj<RtBuffer>> {
++        let block = self.scratch_block.get()?;
++        if length == 0 || length >= self.rt().length() {
++            return None;
++        }
++        let view = self
++            .device
++            .rt()
++            .new_buffer(block.id, 0, length, None)
++            .ok()?;
++        // Unbound capacity, not a measurement of flush or invalidate traffic.
++        use crate::answer::Counter;
++        static VIEWS: Counter = Counter::new("rt-staging-tail-views");
++        static TRIMMED: Counter = Counter::new("rt-staging-tail-trimmed-bytes");
++        VIEWS.count();
++        TRIMMED.count_by(self.rt().length() - length);
++        Some(buffer(&self.device, view, self.options))
++    }
++
+     /// rt's: NULL for a Private buffer, as Metal's. A buffer in a dma-buf's block, which rt maps
+     /// no bytes of, answers the host's mapping of its pages (`KnownBlocks::contents_of`, interim
+     /// until rt takes that mapping), and one in a copy's block the pages it copies.
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index e690510a09117fc3cc3cf3b574dd8e18bb755e6f..f811d1e2f7e1092bb2bb3c4bac28eea0ab0e3e31 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -13501,6 +13501,17 @@ struct Packed {
+     places: Vec<Place>,
+ }
+ 
++impl Packed {
++    /// Only the final piece may have unused capacity. A circulating download has
++    /// fewer buffers than packed pieces and reuses them in later rounds.
++    fn tail_len(&self, buffers: usize) -> Option<u64> {
++        if buffers != self.lens.len() {
++            return None;
++        }
++        self.lens.last().copied()
++    }
++}
++
+ /// Where some of a staged copy's bytes lie in its pieces ([`Packed`]).
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ struct Place {
+@@ -15005,11 +15016,19 @@ fn copy_on<P: Platform>(
+             }
+             (Way::Out, _) => {}
+         }
++        // Keep the full CPU allocation, limiting only the last GPU binding.
++        let tail = packed.tail_len(pieces.len()).and_then(|len| pieces.last()?.scratch_prefix(len));
++        let gpu_piece = |index: usize| -> &P::Buffer {
++            if index + 1 == pieces.len() && let Some(view) = &tail {
++                return view;
++            }
++            &pieces[index]
++        };
+         // A straight fill's shapes take their bytes from the pieces, the buffer none.
+         let into_shapes = straight.filter(|_| way == Way::In);
+         if let Some(pick) = into_shapes {
+             let sources: Vec<shapes::Source<'_, P::Buffer>> = (packed.places.iter())
+-                .map(|p| (&*pieces[p.piece], p.bytes.clone(), p.at))
++                .map(|p| (gpu_piece(p.piece), p.bytes.clone(), p.at))
+                 .collect();
+             let table = &mut cache.shapes;
+             let filled = shapes::fill_from::<P>(blit, &sources, table, pick, &mut counts.shapes);
+@@ -15040,7 +15059,7 @@ fn copy_on<P: Platform>(
+                 (Some((_, _, _, second)), 1) => second,
+                 _ => blit,
+             };
+-            let piece = &*pieces[place.piece];
++            let piece = gpu_piece(place.piece);
+             let copied = match way {
+                 Way::In => between::<P>(on, (&cache.device, piece), place, way),
+                 Way::Out => from.copy_into(on, piece, place),
+@@ -23070,6 +23089,23 @@ pub(super) mod tests {
+         assert!(pack([], piece).lens.is_empty());
+     }
+ 
++    #[test]
++    fn staging_tail_covers_every_packed_byte_and_skips_circulated_pieces() {
++        let g = PIECE_GRANULE;
++        let piece = 16 << 20;
++        for bytes in [1, g, g + 1, piece - 1, piece, piece + 1, 2 * piece] {
++            let packed = pack(std::iter::once(0..bytes), piece);
++            let n = packed.lens.len();
++            let tail = packed.tail_len(n).unwrap();
++            assert_eq!((n as u64 - 1) * piece + tail, bytes.next_multiple_of(g));
++        }
++        let sparse = pack([100..200, 3 * g..4 * g], piece);
++        assert_eq!(sparse.tail_len(1), Some(2 * g));
++        let long = pack(std::iter::once(0..3 * piece + 1), piece);
++        assert_eq!(long.tail_len(ROUND_PIECES), None);
++        assert_eq!(pack([], piece).tail_len(0), None);
++    }
++
+     /// The bytes of spans a staged copy out moves into its pages lie where [`pack`] laid the
+     /// bytes that hold them ([`placed`]): each span cut at the places it crosses, each part at
+     /// its place's piece, from its place's offset there on

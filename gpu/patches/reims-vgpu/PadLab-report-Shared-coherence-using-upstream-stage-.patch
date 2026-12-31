@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:29:53 +0800
+Subject: [PATCH] PadLab: report Shared coherence using upstream stage counters
+ on request
+
+Signed-off-by: Flyme-theMoon <134471994+Flyme-theMoon@users.noreply.github.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 7ad03b0b8a90825b07146dc8eb1c099cabee9903..32a5de237b11170f3dd978960d5f11d70900fa61 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -537,6 +537,14 @@ pub fn fold_metrics() {
+         fold(folded, folded_counts(&metrics));
+         (metrics, counters.gauges(), unread_kinds(counters, read))
+     };
++    static BREAKDOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if *BREAKDOWN.get_or_init(|| std::env::var("REIMS_VGPU_COHERENCE_BREAKDOWN").as_deref() == Ok("1")) {
++        eprintln!("padlab-coherence: reach={} retire={} event={} staging={} flushed={} invalidated={} flush_ns={} invalidate_ns={}",
++            metrics.shared_reach_flushed_bytes, metrics.shared_retire_flushed_bytes,
++            metrics.shared_event_flushed_bytes, metrics.shared_staging_flushed_bytes,
++            metrics.shared_flushed_bytes, metrics.shared_invalidated_bytes,
++            metrics.shared_flush_nanos, metrics.shared_invalidate_nanos);
++    }
+     note_highest_metrics(&metrics);
+     note_gauges(&gauges);
+     note_over_copy_kinds(kinds);
